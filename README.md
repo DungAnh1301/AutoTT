@@ -1,4 +1,4 @@
-# ⚡ AutoTT Pro (`v1.3.1`)
+# ⚡ AutoTT Pro (`v1.3.2`)
 
 Hệ thống quản lý dàn kênh TikTok đa quốc gia (GPMLogin + Sticky ExpressVPN/Proxy) kết hợp **100% Nguồn Kênh YouTube**: Tự động quét bốc video chưa đăng (3 Tầng + Cache SQLite `0.01s`), Render 9:16 Chia Part GPU NVENC và **Chạy Cuốn Chiếu (Render Xong ➔ Đăng Luôn ➔ Tự Xóa File Rác)**.
 
@@ -8,7 +8,7 @@ Hệ thống quản lý dàn kênh TikTok đa quốc gia (GPMLogin + Sticky Expr
 
 ### Cách 1: Bản Portable (khuyên dùng — không cần cài Python)
 
-1. Tải file **`AutoTT-Portable-v1.3.1-win64.zip`** tại mục **[Releases](https://github.com/DungAnh1301/AutoTT/releases/latest)**.
+1. Tải file **`AutoTT-Portable-v1.3.2-win64.zip`** tại mục **[Releases](https://github.com/DungAnh1301/AutoTT/releases/latest)**.
 2. Giải nén toàn bộ ra một thư mục bất kỳ (ví dụ `D:\AutoTT`).
 3. Chạy **`AutoTT.exe`** (hoặc `Run-AutoTT.bat`) trong thư mục vừa giải nén.
 
@@ -58,6 +58,7 @@ Máy mới sẽ tự tạo CSDL và cấu hình mặc định ở lần chạy �
 2. **Kho Kênh YouTube & Chống Đăng Trùng Vĩnh Viễn (`Tab 2`)**
    - Thuật toán Đào Sâu 3 Tầng (`yt-dlp` + `bin/deno.exe` + `youtube_cookies.txt`) kết hợp Cache SQLite siêu tốc.
    - Mọi `video_id` đã Render & Đăng đều lưu cứng `COMPLETED` vĩnh viễn, tuyệt đối không bao giờ đăng lại.
+- **Tự động cập nhật:** kiểm tra GitHub Release mới khi mở AutoTT, tải & cài bản portable mới rồi tự khởi động lại; giữ nguyên dữ liệu/cấu hình. Có nút **Kiểm tra cập nhật** ở thanh bên và tab Hệ thống.
 3. **Chạy Cuốn Chiếu "Render Cái Đăng Luôn" (`Tab 3` + `Tab 4`)**
    - Tải trước video YouTube gối đầu bằng mạng gốc VN ➔ Render 9:16 Chia Part GPU NVENC (CapCut 20dB Limiter, Blur/Crop, Lọc màu, Thẻ Tiêu Đề bo góc đa ngôn ngữ) ➔ Đẩy sang mở GPM + VPN đăng lên TikTok Studio ngay khi xong từng kênh và tự xóa sạch file `.mp4`.
 
@@ -67,7 +68,7 @@ Máy mới sẽ tự tạo CSDL và cấu hình mặc định ở lần chạy �
 
 - **Build EXE & đóng gói portable:**
   ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_portable.ps1 -Version v1.3.1
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_portable.ps1 -Version v1.3.2
   ```
   Script sẽ chạy PyInstaller theo `AutoTT.spec`, gom runtime sạch (không kèm dữ liệu cá nhân) và tạo file ZIP trong thư mục gốc.
 - **Build EXE nhanh:** chạy `build_exe.bat`.

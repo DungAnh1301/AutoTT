@@ -266,6 +266,15 @@ class TabSettings(QWidget):
         self.lbl_clis_found.setStyleSheet("font-size: 11px; color: #94a3b8;")
         v_tele.addWidget(self.lbl_clis_found)
 
+        upd_row = QHBoxLayout()
+        self.chk_auto_update = QCheckBox("Tự động kiểm tra bản mới khi mở AutoTT")
+        self.chk_auto_update.setChecked(True)
+        upd_row.addWidget(self.chk_auto_update, 1)
+        self.btn_check_update = QPushButton("🔄 Kiểm tra cập nhật")
+        self.btn_check_update.clicked.connect(self.on_check_update)
+        upd_row.addWidget(self.btn_check_update)
+        v_tele.addLayout(upd_row)
+
         v_tele.addStretch()
 
         bot_act = QHBoxLayout()
@@ -327,6 +336,7 @@ class TabSettings(QWidget):
         self.spin_max_cycles.setValue(int(s.get("max_channel_cycles", 3) or 3))
         self.txt_tele_token.setText(str(s.get("tele_bot_token") or ""))
         self.txt_tele_chat.setText(str(s.get("tele_chat_id") or ""))
+        self.chk_auto_update.setChecked(bool(s.get("auto_update_check", True)))
 
         active_ck = get_active_youtube_cookie_file()
         if active_ck and Path(active_ck).is_file():
@@ -649,9 +659,17 @@ class TabSettings(QWidget):
             "max_channel_cycles": int(self.spin_max_cycles.value()),
             "tele_bot_token": self.txt_tele_token.text().strip(),
             "tele_chat_id": self.txt_tele_chat.text().strip(),
+            "auto_update_check": self.chk_auto_update.isChecked(),
         })
         self.refresh_diagnostics()
         QMessageBox.information(self, "Đã lưu", "✅ Đã lưu toàn bộ cấu hình hệ thống!")
+
+    def on_check_update(self):
+        win = self.window()
+        if hasattr(win, "check_for_updates"):
+            win.check_for_updates(manual=True)
+        else:
+            QMessageBox.information(self, "Cập nhật", "Không tìm thấy trình kiểm tra cập nhật.")
 
     def on_test_telegram(self):
         self.on_save()

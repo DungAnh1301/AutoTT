@@ -1,4 +1,4 @@
-AutoTT v1.3.1 - BAN PORTABLE (Windows 10/11 64-bit)
+AutoTT v1.3.2 - BAN PORTABLE (Windows 10/11 64-bit)
 ====================================================
 
 CACH CHAY

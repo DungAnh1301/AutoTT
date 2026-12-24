@@ -51,7 +51,7 @@ DEFAULT_GPM_URL = "http://127.0.0.1:19995"
 
 APP_NAME = "AutoTT"
 APP_SUBTITLE = "YOUTUBE CHANNEL ➔ CLI AI ➔ GPU RENDER ➔ TIKTOK AUTO"
-APP_VERSION = "v1.3.1"
+APP_VERSION = "v1.3.2"
 
 DEFAULT_AI_PROMPT_TEMPLATE = (
     "Original video title: \"{original_title}\"\n"
@@ -133,6 +133,7 @@ DEFAULT_APP_SETTINGS: Dict[str, Any] = {
     "render_threads": 1,
     "upload_threads": 1,
     "max_channel_cycles": 3,
+    "auto_update_check": True,
 }
 
 for _p in [BIN_DIR, CONFIG_DIR, DATA_DIR, AVATARS_DIR, BACKUPS_DIR, DOWNLOADS_DIR, OUTPUTS_DIR, TEMP_DIR]:
