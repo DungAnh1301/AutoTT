@@ -1,4 +1,4 @@
-# ⚡ AutoTT Pro (`v1.3.8`)
+# ⚡ AutoTT Pro (`v1.3.9`)
 
 Hệ thống quản lý dàn kênh TikTok đa quốc gia (GPMLogin + Sticky ExpressVPN/Proxy) kết hợp **100% Nguồn Kênh YouTube**: Tự động quét bốc video chưa đăng (3 Tầng + Cache SQLite `0.01s`), Render 9:16 Chia Part GPU NVENC và **Chạy Cuốn Chiếu (Render Xong ➔ Đăng Luôn ➔ Tự Xóa File Rác)**.
 
@@ -8,7 +8,7 @@ Hệ thống quản lý dàn kênh TikTok đa quốc gia (GPMLogin + Sticky Expr
 
 ### Cách 1: Bản Portable (khuyên dùng — không cần cài Python)
 
-1. Tải file **`AutoTT-Portable-v1.3.8-win64.zip`** tại mục **[Releases](https://github.com/DungAnh1301/AutoTT/releases/latest)**.
+1. Tải file **`AutoTT-Portable-v1.3.9-win64.zip`** tại mục **[Releases](https://github.com/DungAnh1301/AutoTT/releases/latest)**.
 2. Giải nén toàn bộ ra một thư mục bất kỳ (ví dụ `D:\AutoTT`).
 3. Chạy **`AutoTT.exe`** (hoặc `Run-AutoTT.bat`) trong thư mục vừa giải nén.
 
@@ -69,7 +69,7 @@ Máy mới sẽ tự tạo CSDL và cấu hình mặc định ở lần chạy �
 
 - **Build EXE & đóng gói portable:**
   ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_portable.ps1 -Version v1.3.8
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_portable.ps1 -Version v1.3.9
   ```
   Script sẽ chạy PyInstaller theo `AutoTT.spec`, gom runtime sạch (không kèm dữ liệu cá nhân) và tạo file ZIP trong thư mục gốc.
 - **Build EXE nhanh:** chạy `build_exe.bat`.

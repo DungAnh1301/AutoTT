@@ -419,42 +419,92 @@ class TikTokMetricsCollector:
             logger.error(f"Lỗi extract cookies: {e}")
             return "", False
 
+    # [SSMATOOL GỐC] Endpoint data/insight cần đủ 7 loại history, days=58, end_days=1
+    _INSIGHT_HISTORY_TYPES_58D = (
+        "vv_history",
+        "pv_history",
+        "like_history",
+        "comment_history",
+        "share_history",
+        "follower_num_history",
+        "reached_audience_history",
+    )
+    _INSIGHT_REFERER = 'https://www.tiktok.com/tiktokstudio/analytics/?dateRange={"type":"fixed","pastDay":28}'
+
     @staticmethod
-    def parse_video_views_30d(payload, today):
+    def _parse_insight_day(raw_date):
+        raw_date = str(raw_date or "").strip()
+        if not raw_date:
+            return None
+        try:
+            if re.fullmatch(r"[0-9]{10}([0-9]{3})?", raw_date):
+                return datetime.fromtimestamp(int(raw_date[:10]), timezone.utc).date()
+            return date.fromisoformat(raw_date)
+        except (ValueError, OverflowError, OSError):
+            return None
+
+    @classmethod
+    def parse_video_views_30d(cls, payload, today):
         history = payload.get("vv_history")
         if history is None:
             history = payload.get("video_views")
-        if not isinstance(history, list) or len(history) != 30:
+        # Chấp nhận cả payload 30 ngày cũ và payload 58 ngày kiểu SSMATool gốc.
+        if not isinstance(history, list) or len(history) not in (30, 58):
             return None
-        remaining = {today - timedelta(days=offset) for offset in range(1, 31)}
-        total = 0
+        expected_days = {today - timedelta(days=offset) for offset in range(1, 31)}
+        parsed = []
+        has_date_field = False
         for entry in history:
             if not isinstance(entry, dict):
                 return None
-            raw_date = str(entry.get("date", entry.get("time", entry.get("timestamp", ""))))
-            try:
-                if re.fullmatch(r"[0-9]{10}([0-9]{3})?", raw_date):
-                    day = datetime.fromtimestamp(int(raw_date[:10]), timezone.utc).date()
-                else:
-                    day = date.fromisoformat(raw_date)
-            except (ValueError, OverflowError, OSError):
+            raw_date = entry.get("date", entry.get("time", entry.get("timestamp", "")))
+            if raw_date not in (None, ""):
+                has_date_field = True
+            raw_value = entry.get("value", entry.get("count"))
+            if raw_value is None:
+                # API thật trả {"status": 2} cho ngày chưa có số liệu (thường là hôm nay) -> tính 0
+                if "status" not in entry:
+                    return None
+                value = None
+            elif not re.fullmatch(r"[0-9]{1,15}", str(raw_value)):
                 return None
-            value = entry.get("value", entry.get("count"))
-            if day not in remaining or not re.fullmatch(r"[0-9]{1,15}", str(value)):
-                return None
-            remaining.remove(day)
-            total += int(value)
-        return total
+            else:
+                value = int(raw_value)
+            parsed.append((cls._parse_insight_day(raw_date), value))
+
+        # Payload thật của /aweme/v2/data/insight/ không kèm cột ngày:
+        # days=58&end_days=1 -> 58 phần tử, phần tử cuối (hôm nay) thường {"status":2} không có value.
+        # Cửa sổ 30 ngày gần nhất = history[28:58] (30 phần tử, ngày chưa có số liệu tính 0)
+        # thay vì [29:57] của SSMATool gốc (chỉ 28 ngày). Payload 30 ngày cũ (days=30) cũng được chấp nhận.
+        if not has_date_field:
+            window = parsed[28:58] if len(history) == 58 else parsed
+            return sum(value for _, value in window if value is not None)
+
+        if any(day is None for day, _ in parsed):
+            return None
+        days = [day for day, _ in parsed]
+        if len(set(days)) != len(days):
+            return None
+        if not expected_days.issubset(set(days)):
+            return None
+        return sum(value for day, value in parsed if day in expected_days and value is not None)
 
     _INSIGHT_SCRIPT = """
         (async () => {
             try {
-                const req = encodeURIComponent(JSON.stringify([
-                    { insigh_type: "vv_history", days: 30, end_days: 1 },
-                    { insigh_type: "follower_num" }
-                ]));
-                const url = "https://www.tiktok.com/aweme/v2/data/insight/?locale=en&aid=1988&type_requests=" + req;
-                const resp = await fetch(url, { credentials: "include" });
+                const historyTypes = [
+                    "vv_history", "pv_history", "like_history", "comment_history",
+                    "share_history", "follower_num_history", "reached_audience_history"
+                ];
+                const typeRequests = historyTypes.map(t => ({ insigh_type: t, days: 58, end_days: 1 }));
+                typeRequests.push({ insigh_type: "follower_num" });
+                const req = encodeURIComponent(JSON.stringify(typeRequests));
+                const url = "https://www.tiktok.com/aweme/v2/data/insight/?aid=1988&app_language=en&type_requests=" + req;
+                const resp = await fetch(url, {
+                    credentials: "include",
+                    headers: { "Accept": "application/json, text/plain, */*" },
+                    referrer: "https://www.tiktok.com/tiktokstudio/analytics/?dateRange=%7B%22type%22%3A%22fixed%22%2C%22pastDay%22%3A28%7D"
+                });
                 if (!resp.ok) { done({ ok: false, status: resp.status }); return; }
                 const data = await resp.json();
                 const today = new Date();

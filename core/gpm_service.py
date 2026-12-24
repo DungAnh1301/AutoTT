@@ -260,17 +260,21 @@ class GPMService:
             "win_pos": win_pos
         }
 
+        # Khởi động Chrome GPM có thể mất hơn 10 giây (nhất là máy nhiều profile):
+        # dùng timeout riêng rộng hơn timeout đọc thường để không báo lỗi oan khi GPM vẫn đang mở Chrome.
+        start_timeout = max(float(self.timeout or 10.0), 45.0)
+
         # Try API v3 first
         url_v3 = f"{self.base_url}/api/v3/profiles/start/{profile_id}"
         try:
-            res = requests.get(url_v3, params=params, timeout=self.timeout)
+            res = requests.get(url_v3, params=params, timeout=start_timeout)
             if res.status_code == 200:
                 data = res.json()
                 return self._parse_start_response(data)
             elif res.status_code == 404:
                 # Fallback to query param version
                 url_fallback = f"{self.base_url}/v2/start?profile_id={profile_id}"
-                res_fb = requests.get(url_fallback, timeout=self.timeout)
+                res_fb = requests.get(url_fallback, timeout=start_timeout)
                 if res_fb.status_code == 200:
                     return self._parse_start_response(res_fb.json())
 

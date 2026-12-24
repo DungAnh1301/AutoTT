@@ -1143,6 +1143,83 @@ class TestAutoTTPostAudit(unittest.TestCase):
                 tab.deleteLater()
                 app.processEvents()
 
+    def test_36_ssmatool_insight_58d_query_and_true_30_day_sum(self):
+        from core.tiktok_metrics import TikTokMetricsCollector
+
+        collector = TikTokMetricsCollector()
+        script = TikTokMetricsCollector._INSIGHT_SCRIPT
+        for token in TikTokMetricsCollector._INSIGHT_HISTORY_TYPES_58D:
+            self.assertIn(token, script)
+        self.assertIn("days: 58, end_days: 1", script)
+        self.assertIn("aid=1988&app_language=en", script)
+        self.assertIn("pastDay%22%3A28", script)
+
+        today = date(2027, 1, 31)
+        history_58 = [
+            {"date": (today - timedelta(days=offset)).isoformat(), "value": str(offset)}
+            for offset in range(58, 0, -1)
+        ]
+        result = {
+            "ok": True,
+            "today": today.isoformat(),
+            "data": {"vv_history": history_58, "follower_num": {"value": 77}, "status_code": 0},
+        }
+        views, followers = collector.parse_studio_insights(result)
+        self.assertEqual(views, sum(range(1, 31)))
+        self.assertEqual(followers, 77)
+
+        # Không có cột ngày: fallback đúng cửa sổ 30 ngày history[28:58] (không phải [29:57] thiếu 2 ngày)
+        history_no_date = [{"value": str(i + 1)} for i in range(58)]
+        self.assertEqual(
+            collector.parse_video_views_30d({"vv_history": history_no_date}, today),
+            sum(range(29, 59)),
+        )
+
+        # Thiếu ngày hôm qua hoặc trùng ngày -> từ chối, không ghi đè số cũ
+        missing_yesterday = list(history_58)
+        missing_yesterday[-1] = {"date": (today - timedelta(days=31)).isoformat(), "value": "1"}
+        self.assertIsNone(collector.parse_video_views_30d({"vv_history": missing_yesterday}, today))
+        duplicate_day = list(history_58)
+        duplicate_day[-1] = dict(duplicate_day[-2])
+        self.assertIsNone(collector.parse_video_views_30d({"vv_history": duplicate_day}, today))
+
+        # Payload thật của API insight: không có cột ngày, phần tử cuối {"status": 2} không có value
+        live_history_58 = [{"status": 0, "value": str(i + 1)} for i in range(57)] + [{"status": 2}]
+        self.assertEqual(
+            collector.parse_video_views_30d({"vv_history": live_history_58}, today),
+            sum(range(29, 58)),
+        )
+        # Payload days=30 (bản cũ) cũng có phần tử cuối status=2
+        live_history_30 = live_history_58[28:57] + [{"status": 2}]
+        self.assertEqual(len(live_history_30), 30)
+        self.assertEqual(
+            collector.parse_video_views_30d({"vv_history": live_history_30}, today),
+            sum(range(29, 58)),
+        )
+        # Thiếu value mà không có status -> payload lỗi, từ chối
+        broken_history = [{"status": 0, "value": "1"} for _ in range(57)] + [{}]
+        self.assertIsNone(collector.parse_video_views_30d({"vv_history": broken_history}, today))
+
+    def test_37_gpm_start_profile_uses_extended_timeout(self):
+        from unittest.mock import Mock, patch
+        from core.gpm_service import GPMService
+
+        svc = GPMService(base_url="http://127.0.0.1:13600", timeout=10.0)
+        ok_resp = Mock(status_code=200)
+        ok_resp.json.return_value = {
+            "success": True,
+            "data": {"remote_debugging_address": "127.0.0.1:5555", "driver_path": "gpmdriver.exe"},
+        }
+        with patch("core.gpm_service.requests.get", return_value=ok_resp) as get_mock, \
+                patch.object(svc, "ensure_gpm_running", return_value=(True, "")), \
+                patch("core.vpn_manager.ensure_gpm_only_split_tunnel", return_value=None):
+            res = svc.start_profile("45251e8f-d182-4cf1-b1f1-dd050b29e54f")
+
+        self.assertTrue(res["success"])
+        self.assertEqual(res["remote_debugging_address"], "127.0.0.1:5555")
+        self.assertEqual(res["driver_path"], "gpmdriver.exe")
+        self.assertGreaterEqual(get_mock.call_args.kwargs["timeout"], 45.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
