@@ -1220,6 +1220,340 @@ class TestAutoTTPostAudit(unittest.TestCase):
         self.assertEqual(res["driver_path"], "gpmdriver.exe")
         self.assertGreaterEqual(get_mock.call_args.kwargs["timeout"], 45.0)
 
+    def test_38_hidden_direct_insight_url_headers_and_curl_stdin_security(self):
+        import json as _json
+        import urllib.parse
+        from unittest.mock import Mock, patch
+        from core.tiktok_metrics import TikTokMetricsCollector, _run_curl_insight_request
+
+        collector = TikTokMetricsCollector()
+        url = collector.build_insight_url()
+        self.assertTrue(url.startswith(
+            "https://www.tiktok.com/aweme/v2/data/insight/?aid=1988&app_language=en&type_requests="
+        ))
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query, keep_blank_values=True)
+        self.assertEqual(query["aid"], ["1988"])
+        self.assertEqual(query["app_language"], ["en"])
+        reqs = _json.loads(query["type_requests"][0])
+        self.assertEqual(len(reqs), 8)
+        self.assertEqual([r["insigh_type"] for r in reqs[:7]], list(TikTokMetricsCollector._INSIGHT_HISTORY_TYPES_58D))
+        for r in reqs[:7]:
+            self.assertEqual((r["days"], r["end_days"]), (58, 1))
+        self.assertEqual(reqs[7], {"insigh_type": "follower_num"})
+
+        cookie = "sessionid=secret123; ttwid=abc; msToken=xyz"
+        headers = collector.build_insight_headers(cookie)
+        self.assertEqual(
+            headers["referer"],
+            "https://www.tiktok.com/tiktokstudio/analytics/?dateRange=%7B%22type%22%3A%22fixed%22%2C%22pastDay%22%3A28%7D",
+        )
+        self.assertIn("Chrome/118.0.0.0", headers["user-agent"])
+        self.assertIn('"macOS"', headers["sec-ch-ua-platform"])
+        self.assertEqual(headers["cookie"], cookie)
+
+        fake_proc = Mock(
+            returncode=0,
+            stdout='{"status_code":0,"vv_history":[]}\n__AUTOTT_DIRECT_HTTP_CODE__:200',
+            stderr="",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "curl.exe"
+            exe.write_bytes(b"")
+            with (
+                patch("core.tiktok_metrics.subprocess.run", return_value=fake_proc) as run_mock,
+                patch.dict(os.environ, {
+                    "HTTPS_PROXY": "http://127.0.0.1:18120",
+                    "HTTP_PROXY": "http://127.0.0.1:18120",
+                    "PATH": os.environ.get("PATH", ""),
+                }, clear=True),
+            ):
+                status, body, err = _run_curl_insight_request(
+                    "https://www.tiktok.com/aweme/v2/data/insight/",
+                    headers,
+                    timeout=5,
+                    curl_exe=str(exe),
+                )
+        self.assertEqual((status, err), (200, ""))
+        self.assertIn('"status_code":0', body)
+        argv = run_mock.call_args.args[0]
+        joined_argv = " ".join(str(a) for a in argv)
+        self.assertNotIn("secret123", joined_argv)
+        self.assertNotIn("msToken=xyz", joined_argv)
+        self.assertIn("-q", argv)
+        self.assertIn("--noproxy", argv)
+        self.assertIn("--max-time", argv)
+        self.assertIn("--connect-timeout", argv)
+        kwargs = run_mock.call_args.kwargs
+        self.assertIn('header = "cookie: sessionid=secret123; ttwid=abc; msToken=xyz"', kwargs["input"])
+        self.assertIn('url = "https://www.tiktok.com/aweme/v2/data/insight/"', kwargs["input"])
+        self.assertNotIn("HTTPS_PROXY", kwargs["env"])
+        self.assertNotIn("HTTP_PROXY", kwargs["env"])
+
+        # status_code=8 (Login expired) -> needs_gpm=True để fallback GPM Chrome
+        with (
+            patch("core.uploader.vpn_engine.get_direct_http_helper_path", return_value=r"C:\Windows\System32\curl.exe"),
+            patch(
+                "core.tiktok_metrics._run_curl_insight_request",
+                return_value=(200, '{"status_code":8,"status_msg":"Login expired"}', ""),
+            ),
+        ):
+            expired = collector.fetch_insight_direct_http(cookie)
+        self.assertFalse(expired["ok"])
+        self.assertTrue(expired["needs_gpm"])
+        self.assertEqual(expired["status_code"], 8)
+
+        # Live-shaped payload: 58 entries, last {"status":2} -> 30-day window [28:58]
+        live_hist = [{"status": 0, "value": str(i + 1)} for i in range(57)] + [{"status": 2}]
+        live_payload = {"status_code": 0, "vv_history": live_hist, "follower_num": {"value": 35}}
+        with (
+            patch("core.uploader.vpn_engine.get_direct_http_helper_path", return_value=r"C:\Windows\System32\curl.exe"),
+            patch("core.tiktok_metrics._run_curl_insight_request", return_value=(200, _json.dumps(live_payload), "")),
+        ):
+            ok_res = collector.fetch_insight_direct_http(cookie)
+        self.assertTrue(ok_res["ok"], ok_res)
+        self.assertEqual(ok_res["views_30d"], sum(range(29, 58)))
+        self.assertEqual(ok_res["followers"], 35)
+
+    def test_39_hidden_direct_scan_updates_views_without_gpm(self):
+        import json as _json
+        from unittest.mock import patch
+        from core import tiktok_metrics
+
+        with tempfile.TemporaryDirectory() as tmp:
+            database = DatabaseManager(Path(tmp) / "hidden.db")
+            url = "https://www.tiktok.com/@user4061274619060"
+            acc_id = database.add_tiktok_account(
+                "US-501-2", "gpm-501", gpm_note="US-501-2", tiktok_url=url,
+                cookies="sessionid=abc; ttwid=xyz; msToken=123",
+                followers=10, views_7d=4000, country_code="US",
+            )
+            hist = [{"status": 0, "value": str(i + 1)} for i in range(57)] + [{"status": 2}]
+            expected_views = sum(range(29, 58))
+            payload = {"status_code": 0, "vv_history": hist, "follower_num": {"value": 35}}
+            fake_curl = Path(tmp) / "curl.exe"
+            fake_curl.write_bytes(b"")
+            collector = tiktok_metrics.TikTokMetricsCollector()
+            with (
+                patch.object(tiktok_metrics, "db_manager", database),
+                patch("core.vpn_manager.detect_account_country", return_value="US"),
+                patch("core.uploader.vpn_engine.ensure_direct_http_split_helper_ready", return_value=True),
+                patch("core.uploader.vpn_engine.get_direct_http_helper_path", return_value=str(fake_curl)),
+                patch("core.vpn_manager.ensure_vpn_for_country", return_value={"success": True, "slug": "usa-las-vegas"}) as vpn_guard,
+                patch("core.vpn_manager.get_current_vpn_status", return_value={"connected": True}),
+                patch.object(
+                    tiktok_metrics, "_run_curl_insight_request",
+                    return_value=(200, _json.dumps(payload), ""),
+                ) as curl_mock,
+                patch.object(tiktok_metrics, "fetch_tiktok_stats", return_value={
+                    "follower_count": 34,
+                    "video_count": 12,
+                    "views_7d": 999,
+                    "canonical_url": url,
+                    "user_uid": "",
+                }),
+                patch.object(collector.gpm, "start_profile") as gpm_start,
+            ):
+                res = collector.sync_account(acc_id, "gpm-501", close_browser_after=True, force_gpm=False)
+
+            self.assertTrue(res["success"], res)
+            self.assertTrue(res.get("hidden_direct"))
+            self.assertEqual(res["views_7d"], expected_views)
+            self.assertEqual(res["followers"], 35)
+            self.assertEqual(res["message"], f"Quét ẩn HTTP: 35 followers, View 30D: {expected_views:,}")
+            saved = database.get_tiktok_account(acc_id)
+            self.assertEqual(saved["followers"], 35)
+            self.assertEqual(saved["views_7d"], expected_views)
+            self.assertEqual(saved["video_count"], 12)
+            self.assertTrue(saved["views_30d_checked_at"])
+            vpn_guard.assert_called_once_with("US", ma_note="US-501-2")
+            curl_mock.assert_called_once()
+            self.assertEqual(curl_mock.call_args.args[0], collector.build_insight_url())
+            self.assertEqual(curl_mock.call_args.args[1]["cookie"], "sessionid=abc; ttwid=xyz; msToken=123")
+            gpm_start.assert_not_called()
+
+    def test_40_hidden_scan_expired_cookie_falls_back_to_gpm(self):
+        import json as _json
+        from unittest.mock import patch
+        from core import tiktok_metrics
+
+        with tempfile.TemporaryDirectory() as tmp:
+            database = DatabaseManager(Path(tmp) / "fallback.db")
+            acc_id = database.add_tiktok_account(
+                "US-501-2", "gpm-501", gpm_note="US-501-2",
+                tiktok_url="https://www.tiktok.com/@user4061274619060",
+                cookies="sessionid=expired; ttwid=xyz",
+                country_code="US",
+            )
+            fake_curl = Path(tmp) / "curl.exe"
+            fake_curl.write_bytes(b"")
+            collector = tiktok_metrics.TikTokMetricsCollector()
+            with (
+                patch.object(tiktok_metrics, "db_manager", database),
+                patch("core.vpn_manager.detect_account_country", return_value="US"),
+                patch("core.uploader.vpn_engine.ensure_direct_http_split_helper_ready", return_value=True),
+                patch("core.uploader.vpn_engine.get_direct_http_helper_path", return_value=str(fake_curl)),
+                patch("core.vpn_manager.ensure_vpn_for_country", return_value={"success": True}) as vpn_guard,
+                patch("core.vpn_manager.get_current_vpn_status", return_value={"connected": True}),
+                patch.object(
+                    tiktok_metrics, "_run_curl_insight_request",
+                    return_value=(200, _json.dumps({"status_code": 8, "status_msg": "Login expired"}), ""),
+                ),
+                patch.object(tiktok_metrics, "fetch_tiktok_stats") as embed_mock,
+                patch.object(
+                    collector.gpm, "start_profile",
+                    return_value={"success": False, "message": "MOCK_GPM_FALLBACK"},
+                ) as gpm_start,
+            ):
+                res = collector.sync_account(acc_id, "gpm-501", close_browser_after=True, force_gpm=False)
+
+            self.assertFalse(res["success"])
+            self.assertIn("MOCK_GPM_FALLBACK", res["message"])
+            self.assertGreaterEqual(vpn_guard.call_count, 1)
+            gpm_start.assert_called_once_with("gpm-501")
+            embed_mock.assert_not_called()
+            saved = database.get_tiktok_account(acc_id)
+            self.assertEqual(saved["views_7d"], 0)
+            self.assertTrue(saved["cookies"].startswith("sessionid=expired"))
+
+    def test_41_split_tunnel_helper_includes_curl_and_blocks_unsafe_preflight(self):
+        import json as _json
+        from unittest.mock import patch
+        from core.uploader import vpn_engine
+
+        fake_curl = r"C:\Windows\System32\curl.exe"
+        with (
+            patch.object(vpn_engine, "scan_gpm_vpn_only_apps", return_value=[r"C:\GPM\GPMLogin.exe"]),
+            patch.object(vpn_engine, "get_direct_http_helper_path", return_value=fake_curl),
+        ):
+            apps = vpn_engine.scan_vpn_only_apps()
+        self.assertEqual(apps, [r"C:\GPM\GPMLogin.exe", fake_curl])
+
+        # Helper phải là bản copy riêng trong temp/autott_curl_helper.exe (không đưa curl.exe hệ thống vào VPN)
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp2:
+                fake_sys = Path(tmp2) / "System32" / "curl.exe"
+                fake_sys.parent.mkdir(parents=True, exist_ok=True)
+                fake_sys.write_bytes(b"MZ" * 60000)
+                fake_temp = Path(tmp2) / "temp"
+                with (
+                    patch.dict(os.environ, {"SystemRoot": tmp2}, clear=False),
+                    patch("config.settings.TEMP_DIR", fake_temp),
+                ):
+                    helper = vpn_engine.get_direct_http_helper_path()
+                self.assertTrue(helper.lower().endswith("autott_curl_helper.exe"), helper)
+                self.assertTrue(Path(helper).is_file())
+                self.assertEqual(Path(helper).read_bytes()[:2], b"MZ")
+                self.assertNotEqual(Path(helper).resolve(), fake_sys.resolve())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = Path(tmp) / "settings.json"
+            include_rules = [{"linkTarget": "", "mode": "include", "path": r"C:\GPM\GPMLogin.exe"}]
+            settings_path.write_text(
+                _json.dumps({
+                    "splitTunnelEnabled": True,
+                    "defaultRoute": False,
+                    "splitTunnelRules": include_rules,
+                }),
+                encoding="utf-8",
+            )
+            base_set = {os.path.normpath(r"C:\GPM\GPMLogin.exe").lower()}
+            with (
+                patch.object(vpn_engine, "EXPRESSVPN_SETTINGS_PATH", str(settings_path)),
+                patch.object(vpn_engine, "get_direct_http_helper_path", return_value=fake_curl),
+                patch.object(vpn_engine, "get_expressvpn_split_app_status", return_value=(True, base_set)),
+                patch.object(vpn_engine, "is_running_as_admin", return_value=False),
+                patch.object(vpn_engine, "has_expressvpn_split_control_permission", return_value=False),
+            ):
+                # Include-only mode thiếu curl + không có quyền sửa -> phải từ chối để tránh lộ IP nhà
+                self.assertFalse(vpn_engine.ensure_direct_http_split_helper_ready())
+
+            with_curl_set = base_set | {os.path.normpath(fake_curl).lower()}
+            with (
+                patch.object(vpn_engine, "EXPRESSVPN_SETTINGS_PATH", str(settings_path)),
+                patch.object(vpn_engine, "get_direct_http_helper_path", return_value=fake_curl),
+                patch.object(vpn_engine, "get_expressvpn_split_app_status", return_value=(True, with_curl_set)),
+                patch.object(vpn_engine, "set_expressvpn_split_mode") as set_split,
+            ):
+                self.assertTrue(vpn_engine.ensure_direct_http_split_helper_ready())
+                set_split.assert_not_called()
+
+    def test_42_sync_worker_hidden_scan_sequential_restores_vpn_and_continues_on_error(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from ui.tab_accounts import SyncMetricsWorker
+
+        _app = QApplication.instance() or QApplication([])
+        accounts = [
+            {"id": 1, "gpm_id": "gpm-1", "gpm_note": "US-1"},
+            {"id": 2, "gpm_id": "gpm-2", "gpm_note": "US-2"},
+            {"id": 3, "gpm_id": "gpm-3", "gpm_note": "US-3"},
+        ]
+        calls = []
+
+        def fake_sync(**kwargs):
+            calls.append(kwargs)
+            if kwargs["account_id"] == 2:
+                raise RuntimeError("boom")
+            return {"success": True}
+
+        worker = SyncMetricsWorker(accounts, force_gpm=False)
+        progress, finished = [], []
+        worker.progress_sig.connect(lambda cur, tot, txt: progress.append((cur, tot, txt)))
+        worker.finished_sig.connect(lambda ok, fail: finished.append((ok, fail)))
+        with (
+            patch("ui.tab_accounts.tiktok_metrics_collector.sync_account", side_effect=fake_sync),
+            patch("core.vpn_manager.get_current_vpn_status", side_effect=[{"connected": False}, {"connected": True}]) as st_mock,
+            patch("core.uploader.vpn_engine.disconnect_vpn", return_value=True) as disc_mock,
+        ):
+            worker.run()
+
+        self.assertEqual([c["account_id"] for c in calls], [1, 2, 3])
+        for c in calls:
+            self.assertFalse(c["force_gpm"])
+            self.assertTrue(c["close_browser_after"])
+        self.assertEqual(finished, [(2, 1)])
+        self.assertEqual(st_mock.call_count, 2)
+        disc_mock.assert_called_once()
+        self.assertEqual(disc_mock.call_args.kwargs["vpn_choice"], "ExpressVPN CLI")
+        self.assertFalse(any(p[2].startswith("Đang đồng bộ") for p in progress))
+        self.assertTrue(any("Đang quét ẩn US-1 (1/3)" in p[2] for p in progress))
+        self.assertTrue(any("Đã quét US-3 (3/3)" in p[2] for p in progress))
+
+    def test_43_sync_worker_keeps_preexisting_vpn_and_force_gpm_never_touches_vpn(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from ui.tab_accounts import SyncMetricsWorker
+
+        _app = QApplication.instance() or QApplication([])
+        accounts = [{"id": 1, "gpm_id": "gpm-1", "gpm_note": "US-1"}]
+
+        worker_keep = SyncMetricsWorker(accounts, force_gpm=False)
+        keep_done = []
+        worker_keep.finished_sig.connect(lambda ok, fail: keep_done.append((ok, fail)))
+        with (
+            patch("ui.tab_accounts.tiktok_metrics_collector.sync_account", return_value={"success": True}),
+            patch("core.vpn_manager.get_current_vpn_status", return_value={"connected": True}) as st_mock,
+            patch("core.uploader.vpn_engine.disconnect_vpn") as disc_mock,
+        ):
+            worker_keep.run()
+        self.assertEqual(keep_done, [(1, 0)])
+        self.assertEqual(st_mock.call_count, 1)
+        disc_mock.assert_not_called()
+
+        worker_gpm = SyncMetricsWorker(accounts, force_gpm=True)
+        gpm_done = []
+        worker_gpm.finished_sig.connect(lambda ok, fail: gpm_done.append((ok, fail)))
+        with (
+            patch("ui.tab_accounts.tiktok_metrics_collector.sync_account", return_value={"success": True}) as sync_mock,
+            patch("core.vpn_manager.get_current_vpn_status") as st_mock,
+            patch("core.uploader.vpn_engine.disconnect_vpn") as disc_mock,
+        ):
+            worker_gpm.run()
+        self.assertEqual(gpm_done, [(1, 0)])
+        self.assertTrue(sync_mock.call_args.kwargs["force_gpm"])
+        st_mock.assert_not_called()
+        disc_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

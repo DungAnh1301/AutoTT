@@ -1,4 +1,4 @@
-AutoTT v1.3.9 - BAN PORTABLE (Windows 10/11 64-bit)
+AutoTT v1.4.0 - BAN PORTABLE (Windows 10/11 64-bit)
 ====================================================
 
 CACH CHAY
@@ -19,6 +19,8 @@ DA KEM SAN TRONG BO CAI
 - FFmpeg + FFprobe (thu muc bin\)
 - Deno (bin\deno.exe) cho yt-dlp
 - Sing-box + Proxy Engine (proxy_engine\)
+- Quet an View 30D: tool tu copy curl.exe cua Windows thanh temp\autott_curl_helper.exe
+  va chi them helper nay vao ExpressVPN Split Tunnel (khong dung curl he thong).
 
 CAN CAI THEM TREN MAY MOI (DE DUNG DAY DU TINH NANG)
 ----------------------------------------------------

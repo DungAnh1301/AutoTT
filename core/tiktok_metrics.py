@@ -9,8 +9,10 @@ import logging
 import os
 import random
 import re
+import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
 from typing import Dict, Any, Optional, Tuple, List
@@ -29,6 +31,98 @@ _SENSITIVE_COOKIE_KEYS = {
     "multi_sids", "sid_ucp_v1", "ssid_ucp_v1", "d_ticket", "last_login_method",
     "passport_auth_status",
 }
+
+_DIRECT_HTTP_MARKER = "__AUTOTT_DIRECT_HTTP_CODE__:"
+
+
+def _curl_config_quote(value: Any) -> str:
+    """Quote 1 giá trị cho curl config (-K -) và chặn newline để không chèn option lạ."""
+    text = str(value if value is not None else "").replace("\r", " ").replace("\n", " ")
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _run_curl_insight_request(
+    url: str,
+    headers: Dict[str, str],
+    timeout: float = 30.0,
+    curl_exe: str = "",
+) -> Tuple[int, str, str]:
+    """
+    GET JSON bằng curl.exe trực tiếp (OS socket, không dùng proxy env).
+    URL + headers (kể cả Cookie) truyền qua stdin -K - để không lộ trong command line.
+    Trả về (http_status, body_text, error_text).
+    """
+    exe = str(curl_exe or "").strip()
+    if not exe or not os.path.isfile(exe):
+        return 0, "", "Không tìm thấy curl.exe để gọi HTTP trực tiếp"
+    config_lines = [
+        f"url = {_curl_config_quote(url)}",
+        'request = "GET"',
+    ]
+    for key, val in (headers or {}).items():
+        config_lines.append(f"header = {_curl_config_quote(f'{key}: {val}')}")
+    config_text = "\n".join(config_lines) + "\n"
+    env = os.environ.copy()
+    for key in list(env.keys()):
+        if key.lower() in ("http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy"):
+            env.pop(key, None)
+    connect_timeout = max(3.0, min(10.0, float(timeout) / 3.0))
+    marker = "\n" + _DIRECT_HTTP_MARKER
+    args = [
+        exe, "-q", "-sS", "--compressed", "--noproxy", "*",
+        "--connect-timeout", f"{connect_timeout:.0f}",
+        "--max-time", f"{float(timeout):.0f}",
+        "-K", "-",
+        "-w", marker + "%{http_code}",
+    ]
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    attempts = 3
+    last_err = ""
+    for attempt in range(attempts):
+        try:
+            res = subprocess.run(
+                args,
+                input=config_text,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=float(timeout) + 8.0,
+                creationflags=flags,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            last_err = f"curl quá thời gian chờ ({float(timeout):.0f}s)"
+            if attempt < attempts - 1:
+                time.sleep(1.2 * (attempt + 1))
+                continue
+            return 0, "", last_err
+        except Exception as exc:
+            return 0, "", f"Lỗi chạy curl: {exc}"
+        stdout = res.stdout or ""
+        stderr = (res.stderr or "").strip()
+        if res.returncode != 0:
+            last_err = f"curl exit {res.returncode}: {stderr[:240]}"
+            # Mới thêm curl vào Split Tunnel / VPN vừa Connected: DNS/route có thể chưa sẵn -> thử lại
+            if res.returncode in (6, 7, 28, 35, 52, 56) and attempt < attempts - 1:
+                time.sleep(1.2 * (attempt + 1))
+                continue
+            return 0, "", last_err
+        idx = stdout.rfind(marker)
+        if idx < 0:
+            last_err = f"curl không trả mã HTTP (stderr: {stderr[:200]})"
+            if attempt < attempts - 1:
+                time.sleep(1.2 * (attempt + 1))
+                continue
+            return 0, "", last_err
+        body = stdout[:idx]
+        http_status = 0
+        try:
+            http_status = int(stdout[idx + len(marker):].strip().split()[0])
+        except Exception:
+            pass
+        return http_status, body, ""
+    return 0, "", last_err
 
 
 def _normalize_cookie_header(raw_cookie: str) -> str:
@@ -541,6 +635,134 @@ class TikTokMetricsCollector:
             return None, followers
         return self.parse_video_views_30d(data, today), followers
 
+    _INSIGHT_DIRECT_REFERER = (
+        'https://www.tiktok.com/tiktokstudio/analytics/'
+        '?dateRange=%7B%22type%22%3A%22fixed%22%2C%22pastDay%22%3A28%7D'
+    )
+    _INSIGHT_DIRECT_UA = (
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/118.0.0.0 Safari/537.36"
+    )
+
+    @staticmethod
+    def _cookie_has_session(cookie_header: str) -> bool:
+        raw = _normalize_cookie_header(cookie_header)
+        for part in raw.split(";"):
+            if "=" not in part:
+                continue
+            name, val = part.split("=", 1)
+            if name.strip() in {"sessionid", "sessionid_ss", "tt_chain_token", "sid_guard"} and val.strip():
+                return True
+        return False
+
+    @classmethod
+    def build_insight_url(cls) -> str:
+        """URL data/insight giống SSMATool gốc: đủ 7 history days=58&end_days=1 + follower_num."""
+        requests_payload = [
+            {"insigh_type": history_type, "days": 58, "end_days": 1}
+            for history_type in cls._INSIGHT_HISTORY_TYPES_58D
+        ]
+        requests_payload.append({"insigh_type": "follower_num"})
+        encoded = urllib.parse.quote(
+            json.dumps(requests_payload, separators=(",", ":")), safe=""
+        )
+        return (
+            "https://www.tiktok.com/aweme/v2/data/insight/"
+            "?aid=1988&app_language=en&type_requests=" + encoded
+        )
+
+    @classmethod
+    def build_insight_headers(cls, cookie_header: str) -> Dict[str, str]:
+        return {
+            "accept": "application/json, text/plain, */*",
+            "accept-language": "en-US,en;q=0.9",
+            "referer": cls._INSIGHT_DIRECT_REFERER,
+            "user-agent": cls._INSIGHT_DIRECT_UA,
+            "sec-ch-ua": '"Chromium";v="118", "Google Chrome";v="118", "Not=A?Brand";v="99"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"macOS"',
+            "sec-fetch-dest": "empty",
+            "sec-fetch-mode": "cors",
+            "sec-fetch-site": "same-origin",
+            "cookie": _normalize_cookie_header(cookie_header),
+        }
+
+    def fetch_insight_direct_http(self, cookie_header: str, timeout: float = 30.0) -> Dict[str, Any]:
+        """
+        Quét View 30D + Followers ẩn bằng HTTP trực tiếp (curl.exe qua VPN của nick),
+        dùng cookie Chrome đã lưu trong DB — KHÔNG mở Chrome/GPM.
+        Trả về dict: ok, views_30d, followers; nếu cookie hết hạn -> needs_gpm=True.
+        """
+        from core.uploader.vpn_engine import get_direct_http_helper_path
+
+        curl_exe = get_direct_http_helper_path()
+        if not curl_exe:
+            return {
+                "ok": False,
+                "needs_gpm": True,
+                "error": "Không tìm thấy curl.exe cho quét ẩn View 30D",
+            }
+        http_status, body, err = _run_curl_insight_request(
+            self.build_insight_url(),
+            self.build_insight_headers(cookie_header),
+            timeout=timeout,
+            curl_exe=curl_exe,
+        )
+        if err:
+            return {"ok": False, "http_status": http_status, "error": err}
+        try:
+            payload = json.loads(body) if body else None
+        except Exception as exc:
+            return {
+                "ok": False,
+                "http_status": http_status,
+                "needs_gpm": True,
+                "error": f"Phản hồi insight không phải JSON (HTTP {http_status}): {exc}",
+            }
+        if not isinstance(payload, dict):
+            return {
+                "ok": False,
+                "http_status": http_status,
+                "needs_gpm": True,
+                "error": f"Phản hồi insight không hợp lệ (HTTP {http_status})",
+            }
+        status_code = payload.get("status_code")
+        status_msg = str(payload.get("status_msg") or "").strip()
+        if http_status == 200 and status_code in (0, "0"):
+            views_30d, followers = self.parse_studio_insights({
+                "ok": True,
+                "data": payload,
+                "today": date.today().isoformat(),
+            })
+            if views_30d is not None:
+                return {
+                    "ok": True,
+                    "http_status": 200,
+                    "status_code": status_code,
+                    "views_30d": views_30d,
+                    "followers": followers,
+                }
+            return {
+                "ok": False,
+                "http_status": http_status,
+                "status_code": status_code,
+                "needs_gpm": True,
+                "error": "API insight không trả đủ 58 ngày hợp lệ",
+            }
+        needs_gpm = bool(
+            http_status in (401, 403)
+            or (isinstance(status_code, int) and status_code != 0)
+            or http_status >= 400
+        )
+        detail = status_msg or f"status_code={status_code}"
+        return {
+            "ok": False,
+            "http_status": http_status,
+            "status_code": status_code,
+            "needs_gpm": needs_gpm,
+            "error": f"TikTok insight thất bại (HTTP {http_status}, {detail})",
+        }
+
     def _fetch_studio_views_30d_via_api(self, driver) -> Tuple[Optional[int], Optional[int]]:
         try:
             result = driver.execute_async_script(
@@ -734,6 +956,206 @@ class TikTokMetricsCollector:
                 "message": f"Lỗi cào TikTok Studio: {str(e)}"
             }
 
+    def _sync_account_fast_embed(
+        self,
+        account_id: int,
+        acc_info: Dict[str, Any],
+        existing_url: str,
+        existing_cookie: str,
+    ) -> Dict[str, Any]:
+        """Legacy HTTP Embed scan: cập nhật Followers/video_count/avatar, KHÔNG đụng View 30D."""
+        try:
+            st = fetch_tiktok_stats(existing_url, cookie_str=existing_cookie)
+            cookie_sids = set(re.findall(r"\b[67]\d{18}\b", existing_cookie))
+            web_uid = str(st.get("user_uid") or "").strip()
+            healed_note = ""
+
+            # TỰ ĐỘNG NẮN LINK LỆCH NGAY KHI QUÉT CHỈ SỐ (nếu Cookie GPM đã lưu multi_sids khác với link dán tay)
+            if cookie_sids and web_uid and web_uid not in cookie_sids:
+                matched_real_url = next((_WEB_UID_TO_URL_CACHE[s] for s in cookie_sids if s in _WEB_UID_TO_URL_CACHE), "")
+                if not matched_real_url:
+                    # Thử dò nhanh các link lân cận trong cùng Lô / DB chưa có trong cache
+                    cur_lot = (acc_info.get("phone_note") or "").strip()
+                    all_accs = db_manager.get_all_tiktok_accounts()
+                    ordered = sorted(
+                        all_accs,
+                        key=lambda a: (0 if (a.get("phone_note") or "").strip() == cur_lot else 1, abs(int(a.get("id") or 0) - int(account_id))),
+                    )
+                    known_urls = set(_WEB_UID_TO_URL_CACHE.values())
+                    for cand in ordered[:25]:
+                        cu = (cand.get("tiktok_url") or "").strip()
+                        if not cu or cu in known_urls:
+                            continue
+                        try:
+                            cst = fetch_tiktok_stats(cu)
+                            cuid = str(cst.get("user_uid") or "").strip()
+                            if cuid in cookie_sids:
+                                matched_real_url = cst.get("canonical_url") or cu
+                                break
+                        except Exception:
+                            continue
+
+                if matched_real_url and matched_real_url != existing_url:
+                    logger.info(f"[AUTO-HEAL LINK] Nick #{account_id}: {existing_url} -> {matched_real_url}")
+                    with db_manager.get_connection() as conn:
+                        conn.execute(
+                            """
+                            UPDATE tiktok_accounts
+                            SET tiktok_url = ?, followers = 0, views_7d = 0, views_30d_checked_at = '', prev_followers = 0, prev_views_7d = 0,
+                                followers_delta = 0, views_7d_delta = 0, metrics_baseline_date = '', avatar_path = ''
+                            WHERE id = ?
+                            """,
+                            (matched_real_url, int(account_id)),
+                        )
+                    acc_info["views_7d"] = 0
+                    existing_url = matched_real_url
+                    st = fetch_tiktok_stats(existing_url, cookie_str=existing_cookie)
+                    healed_note = f" | 🔧 Đã tự nắn link chuẩn: {matched_real_url}"
+
+            followers = int(st.get("follower_count") or 0)
+            # Quét nhanh HTTP Embed chỉ đọc tối đa 10 video gần nhất -> KHÔNG ghi đè View 30D chuẩn đã quét từ TikTok Studio!
+            views_7d = int(acc_info.get("views_7d") or 0)
+            raw_vc = st.get("video_count")
+            video_count = int(raw_vc) if raw_vc is not None else None
+            canonical_url = st.get("canonical_url") or existing_url
+
+            prev_status = (acc_info.get("status") or "").lower()
+            if followers >= 10000:
+                status = "graduated"
+            elif prev_status in ("paused", "soaking", "graduated"):
+                status = prev_status
+            else:
+                status = "ready"
+
+            db_manager.update_account_metrics(
+                account_id=account_id,
+                followers=followers,
+                views_7d=None,
+                video_count=video_count,
+                status=status,
+                tiktok_url=canonical_url,
+            )
+            if st.get("avatar_url"):
+                av_local = download_tiktok_avatar(st["avatar_url"], account_id)
+                if av_local:
+                    db_manager.update_account_avatar(account_id, av_local)
+            vc_disp = video_count if video_count is not None else int(acc_info.get("video_count") or 0)
+            return {
+                "success": True,
+                "account_id": account_id,
+                "followers": followers,
+                "views_7d": views_7d,
+                "video_count": vc_disp,
+                "status": status,
+                "has_cookies": bool(existing_cookie),
+                "message": f"Quét nhanh thành công: {followers:,} followers, {vc_disp:,} video, giữ nguyên View 30D{healed_note}",
+            }
+        except Exception as fast_err:
+            logger.info(f"[FAST SYNC] Không quét được HTTP cho nick #{account_id} ({existing_url}): {fast_err}")
+            return {
+                "success": False,
+                "account_id": account_id,
+                "message": f"Không quét được HTTP: {fast_err}",
+            }
+
+    def _sync_account_direct_insight(
+        self,
+        account_id: int,
+        acc_info: Dict[str, Any],
+        existing_url: str,
+        existing_cookie: str,
+    ) -> Dict[str, Any]:
+        """
+        Quét ẩn Followers + View 30D bằng HTTP trực tiếp (curl.exe qua VPN của nick) từ cookie DB.
+        Trả về needs_gpm=True nếu cookie hết hạn/không có phiên -> caller fallback GPM Chrome.
+        """
+        from core.vpn_manager import detect_account_country
+
+        country_code = detect_account_country(acc_info)
+        note_label = (acc_info.get("gpm_note") or acc_info.get("phone_note") or "").strip()
+        if not self._cookie_has_session(existing_cookie):
+            return {"needs_gpm": True, "reason": "cookie không có session đăng nhập"}
+
+        if country_code != "VN":
+            from core.uploader import vpn_engine as vpn_engine_mod
+
+            if not vpn_engine_mod.ensure_direct_http_split_helper_ready():
+                return {
+                    "needs_gpm": True,
+                    "reason": "curl.exe chưa được cấu hình đi qua ExpressVPN Split Tunnel",
+                }
+            from core.vpn_manager import ensure_vpn_for_country, get_current_vpn_status
+
+            vpn_guard = ensure_vpn_for_country(country_code, ma_note=note_label)
+            if not vpn_guard.get("success"):
+                logger.warning(
+                    f"[VPN GUARD] Blocked hidden scan for account {account_id} ({country_code}): "
+                    f"{vpn_guard.get('message')}"
+                )
+                return {
+                    "success": False,
+                    "account_id": account_id,
+                    "blocked_by_vpn": True,
+                    "message": vpn_guard.get("message") or "Không bật được VPN cho nick",
+                }
+            if not get_current_vpn_status().get("connected"):
+                return {
+                    "success": False,
+                    "account_id": account_id,
+                    "blocked_by_vpn": True,
+                    "message": f"⛔ CHẶN QUÉT ẨN! VPN chưa Connected cho [{note_label or account_id}] ({country_code}).",
+                }
+
+        direct = self.fetch_insight_direct_http(existing_cookie)
+        if not direct.get("ok"):
+            # Cookie hết hạn / curl bị chặn / API lỗi -> fallback GPM Chrome (đã qua VPN guard ở trên)
+            return {"needs_gpm": True, "reason": direct.get("error") or "cookie hết hạn"}
+
+        insight_views = int(direct.get("views_30d") or 0)
+        insight_followers = direct.get("followers")
+
+        # Cập nhật best-effort metadata (video_count, avatar, tự nắn link) qua Embed như luồng cũ.
+        embed_res: Optional[Dict[str, Any]] = None
+        try:
+            embed_res = self._sync_account_fast_embed(account_id, acc_info, existing_url, existing_cookie)
+        except Exception as embed_exc:
+            logger.info(f"[HIDDEN SCAN] Embed metadata lỗi cho nick #{account_id}: {embed_exc}")
+
+        cur = db_manager.get_tiktok_account(account_id) or {}
+        if insight_followers is not None:
+            followers = int(insight_followers)
+        elif isinstance(embed_res, dict) and embed_res.get("followers") is not None:
+            followers = int(embed_res["followers"])
+        else:
+            followers = int(cur.get("followers") or acc_info.get("followers") or 0)
+
+        prev_status = (cur.get("status") or acc_info.get("status") or "").lower()
+        if followers >= 10000:
+            status = "graduated"
+        elif prev_status in ("paused", "soaking", "graduated"):
+            status = prev_status
+        else:
+            status = "ready"
+
+        db_manager.update_account_metrics(
+            account_id=account_id,
+            followers=followers,
+            views_30d=insight_views,
+            status=status,
+        )
+        vc_disp = int(cur.get("video_count") or acc_info.get("video_count") or 0)
+        return {
+            "success": True,
+            "account_id": account_id,
+            "followers": followers,
+            "views_7d": insight_views,
+            "video_count": vc_disp,
+            "status": status,
+            "has_cookies": True,
+            "hidden_direct": True,
+            "message": f"Quét ẩn HTTP: {followers:,} followers, View 30D: {insight_views:,}",
+        }
+
     def sync_account(
         self,
         account_id: int,
@@ -743,16 +1165,17 @@ class TikTokMetricsCollector:
     ) -> Dict[str, Any]:
         """
         Complete end-to-end sync workflow for a single TikTok account:
-        - Fast Path (if tiktok_url is known and cookies exist, or HTTP Embed succeeds when not force_gpm):
-          Uses fetch_tiktok_stats(tiktok_url, cookie_str) over HTTP in ~0.5s without opening GPM or needing VPN!
-        - Browser Path (if missing cookies/tiktok_url or force_gpm=True):
-          Opens GPM profile (with VPN guard), extracts Full Cookie via CDP + @username + metrics.
+        - Hidden HTTP Path (force_gpm=False, có cookie DB): gọi API insight trực tiếp bằng curl.exe
+          qua VPN của nick để lấy Followers + View 30D, KHÔNG mở Chrome/GPM.
+          Cookie hết hạn/không có phiên -> tự fallback mở GPM Chrome để làm mới cookie.
+        - Legacy Fast Path (không có cookie): HTTP Embed cập nhật Followers, giữ nguyên View 30D.
+        - Browser Path (force_gpm=True hoặc fallback): mở GPM profile (VPN guard), lấy cookie + chỉ số.
         """
         acc_info = db_manager.get_tiktok_account(account_id) or {}
         existing_url = (acc_info.get("tiktok_url") or "").strip()
         existing_cookie = (acc_info.get("cookies") or "").strip()
 
-        # CHẾ ĐỘ QUÉT CHỈ SỐ NGẦM (force_gpm=False): TUYỆT ĐỐI KHÔNG BẬT CHROME GPM HAY ĐỔI VPN!
+        # CHẾ ĐỘ QUÉT ẨN (force_gpm=False): ưu tiên HTTP trực tiếp + cookie DB (fallback GPM nếu cookie hết hạn)
         if not force_gpm:
             if not existing_url:
                 return {
@@ -760,98 +1183,24 @@ class TikTokMetricsCollector:
                     "account_id": account_id,
                     "message": "Chưa có Link Kênh TikTok (Hãy điền link hoặc chọn '🍪 Lấy Cookie từ GPM')",
                 }
-            try:
-                st = fetch_tiktok_stats(existing_url, cookie_str=existing_cookie)
-                cookie_sids = set(re.findall(r"\b[67]\d{18}\b", existing_cookie))
-                web_uid = str(st.get("user_uid") or "").strip()
-                healed_note = ""
+            if not existing_cookie:
+                return self._sync_account_fast_embed(account_id, acc_info, existing_url, existing_cookie)
 
-                # TỰ ĐỘNG NẮN LINK LỆCH NGAY KHI QUÉT CHỈ SỐ (nếu Cookie GPM đã lưu multi_sids khác với link dán tay)
-                if cookie_sids and web_uid and web_uid not in cookie_sids:
-                    matched_real_url = next((_WEB_UID_TO_URL_CACHE[s] for s in cookie_sids if s in _WEB_UID_TO_URL_CACHE), "")
-                    if not matched_real_url:
-                        # Thử dò nhanh các link lân cận trong cùng Lô / DB chưa có trong cache
-                        cur_lot = (acc_info.get("phone_note") or "").strip()
-                        all_accs = db_manager.get_all_tiktok_accounts()
-                        ordered = sorted(
-                            all_accs,
-                            key=lambda a: (0 if (a.get("phone_note") or "").strip() == cur_lot else 1, abs(int(a.get("id") or 0) - int(account_id))),
-                        )
-                        known_urls = set(_WEB_UID_TO_URL_CACHE.values())
-                        for cand in ordered[:25]:
-                            cu = (cand.get("tiktok_url") or "").strip()
-                            if not cu or cu in known_urls:
-                                continue
-                            try:
-                                cst = fetch_tiktok_stats(cu)
-                                cuid = str(cst.get("user_uid") or "").strip()
-                                if cuid in cookie_sids:
-                                    matched_real_url = cst.get("canonical_url") or cu
-                                    break
-                            except Exception:
-                                continue
+            direct_res = self._sync_account_direct_insight(account_id, acc_info, existing_url, existing_cookie)
+            if not direct_res.get("needs_gpm"):
+                return direct_res
 
-                    if matched_real_url and matched_real_url != existing_url:
-                        logger.info(f"[AUTO-HEAL LINK] Nick #{account_id}: {existing_url} -> {matched_real_url}")
-                        with db_manager.get_connection() as conn:
-                            conn.execute(
-                                """
-                                UPDATE tiktok_accounts
-                                SET tiktok_url = ?, followers = 0, views_7d = 0, views_30d_checked_at = '', prev_followers = 0, prev_views_7d = 0,
-                                    followers_delta = 0, views_7d_delta = 0, metrics_baseline_date = '', avatar_path = ''
-                                WHERE id = ?
-                                """,
-                                (matched_real_url, int(account_id)),
-                            )
-                        acc_info["views_7d"] = 0
-                        existing_url = matched_real_url
-                        st = fetch_tiktok_stats(existing_url, cookie_str=existing_cookie)
-                        healed_note = f" | 🔧 Đã tự nắn link chuẩn: {matched_real_url}"
-
-                followers = int(st.get("follower_count") or 0)
-                # Quét nhanh HTTP Embed chỉ đọc tối đa 10 video gần nhất -> KHÔNG ghi đè View 30D chuẩn đã quét từ TikTok Studio!
-                views_7d = int(acc_info.get("views_7d") or 0)
-                raw_vc = st.get("video_count")
-                video_count = int(raw_vc) if raw_vc is not None else None
-                canonical_url = st.get("canonical_url") or existing_url
-
-                prev_status = (acc_info.get("status") or "").lower()
-                if followers >= 10000:
-                    status = "graduated"
-                elif prev_status in ("paused", "soaking", "graduated"):
-                    status = prev_status
-                else:
-                    status = "ready"
-
-                db_manager.update_account_metrics(
-                    account_id=account_id,
-                    followers=followers,
-                    views_7d=None,
-                    video_count=video_count,
-                    status=status,
-                    tiktok_url=canonical_url,
-                )
-                if st.get("avatar_url"):
-                    av_local = download_tiktok_avatar(st["avatar_url"], account_id)
-                    if av_local:
-                        db_manager.update_account_avatar(account_id, av_local)
-                vc_disp = video_count if video_count is not None else int(acc_info.get("video_count") or 0)
-                return {
-                    "success": True,
-                    "account_id": account_id,
-                    "followers": followers,
-                    "views_7d": views_7d,
-                    "video_count": vc_disp,
-                    "status": status,
-                    "has_cookies": bool(existing_cookie),
-                    "message": f"Quét nhanh thành công: {followers:,} followers, {vc_disp:,} video, giữ nguyên View 30D{healed_note}",
-                }
-            except Exception as fast_err:
-                logger.info(f"[FAST SYNC] Không quét được HTTP cho nick #{account_id} ({existing_url}): {fast_err}")
+            logger.info(
+                f"[HIDDEN SCAN] Nick #{account_id}: cookie không dùng được ({direct_res.get('reason')}) -> fallback GPM Chrome"
+            )
+            acc_info = db_manager.get_tiktok_account(account_id) or acc_info
+            existing_url = (acc_info.get("tiktok_url") or existing_url).strip()
+            existing_cookie = (acc_info.get("cookies") or existing_cookie).strip()
+            if not existing_url:
                 return {
                     "success": False,
                     "account_id": account_id,
-                    "message": f"Không quét được HTTP: {fast_err}",
+                    "message": "Chưa có Link Kênh TikTok để fallback GPM",
                 }
 
         # 0. IP Protection Guard: Ensure foreign accounts NEVER open GPM with VN IP

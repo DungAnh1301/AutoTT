@@ -1,4 +1,5 @@
 import socket
+import shutil
 import urllib.request
 import subprocess
 
@@ -18,6 +19,7 @@ from datetime import datetime
 
 
 EXPRESSVPN_CLI = r"C:\Program Files\ExpressVPN\expressvpnctl.exe"
+EXPRESSVPN_SETTINGS_PATH = r"C:\Program Files\ExpressVPN\data\settings.json"
 
 import threading
 _IP_GUARD_TLS = threading.local()
@@ -2031,6 +2033,88 @@ def scan_gpm_vpn_only_apps() -> list[str]:
     return found
 
 
+def get_direct_http_helper_path() -> str:
+    """
+    Đường dẫn helper curl.exe RIÊNG của AutoTT (copy từ System32 sang temp/autott_curl_helper.exe).
+    Dùng bản copy riêng để chỉ helper này đi qua ExpressVPN Split Tunnel, KHÔNG đưa curl.exe hệ thống
+    vào danh sách VPN (tránh làm curl ngoài đời bị chặn khi VPN đang tắt).
+    """
+    if os.name != "nt":
+        return shutil.which("curl") or ""
+    try:
+        try:
+            from config.settings import TEMP_DIR
+            helper_dir = str(TEMP_DIR)
+        except Exception:
+            helper_dir = os.path.join(os.environ.get("TEMP", "."), "AutoTT")
+        helper = os.path.join(helper_dir, "autott_curl_helper.exe")
+        try:
+            if os.path.isfile(helper) and os.path.getsize(helper) > 100000:
+                return os.path.abspath(helper)
+        except Exception:
+            pass
+        sys_root = os.environ.get("SystemRoot", r"C:\Windows")
+        src = os.path.join(sys_root, "System32", "curl.exe")
+        if not os.path.isfile(src):
+            return ""
+        os.makedirs(helper_dir, exist_ok=True)
+        tmp_dst = helper + ".tmp"
+        shutil.copyfile(src, tmp_dst)
+        os.replace(tmp_dst, helper)
+        return os.path.abspath(helper)
+    except Exception:
+        return ""
+
+
+def scan_vpn_only_apps() -> list[str]:
+    """
+    Toàn bộ app phải đi qua VPN khi ExpressVPN bật Split Tunnel include-only:
+    - GPMLogin.exe + lmodule.exe + mọi nhân Chrome/Firefox trong gpm_browser.
+    - Helper curl.exe riêng (temp/autott_curl_helper.exe) cho quét ẩn Followers/View 30D trực tiếp bằng cookie DB.
+    """
+    apps = list(scan_gpm_vpn_only_apps())
+    helper = get_direct_http_helper_path()
+    if helper:
+        norm = {os.path.normpath(p).lower() for p in apps}
+        if os.path.normpath(helper).lower() not in norm:
+            apps.append(helper)
+    return apps
+
+
+def ensure_direct_http_split_helper_ready(log_func=None) -> bool:
+    """
+    Đảm bảo curl.exe nằm trong danh sách app đi qua VPN (Split Tunnel include-only).
+    Trả về False nếu không xác nhận được an toàn -> caller TUYỆT ĐỐI không gửi cookie nick ngoại
+    qua curl vì sẽ lộ IP mạng nhà.
+    """
+    if os.name != "nt":
+        return bool(get_direct_http_helper_path())
+    helper = get_direct_http_helper_path()
+    if not helper:
+        return False
+    evpn_settings_path = EXPRESSVPN_SETTINGS_PATH
+    if not os.path.isfile(evpn_settings_path):
+        return False
+    try:
+        with open(evpn_settings_path, "r", encoding="utf-8", errors="replace") as f:
+            data = json.load(f)
+        include_only = bool(data.get("splitTunnelEnabled")) and data.get("defaultRoute") is False
+        if not include_only:
+            # Không phải chế độ chỉ định app: khi VPN Connected toàn bộ traffic (kể cả curl) đi VPN.
+            return True
+        enabled, vpn_only = get_expressvpn_split_app_status()
+        target = os.path.normpath(helper).lower()
+        if enabled and target in vpn_only:
+            return True
+        if is_running_as_admin() or has_expressvpn_split_control_permission():
+            set_expressvpn_split_mode(True, log_func=log_func)
+            enabled, vpn_only = get_expressvpn_split_app_status()
+            return bool(enabled and target in vpn_only)
+        return False
+    except Exception:
+        return False
+
+
 def scan_personal_pc_apps() -> list[str]:
     """Alias giữ tương thích ngược: trả về danh sách app GPM/Tool cần đi qua VPN."""
     return scan_gpm_vpn_only_apps()
@@ -2062,7 +2146,7 @@ def get_missing_personal_bypass_apps() -> tuple[bool, list[str]]:
     if os.name != "nt" or not os.path.isfile(evpn_settings_path):
         return True, []
     enabled, vpn_only = get_expressvpn_split_app_status()
-    gpm_apps = scan_gpm_vpn_only_apps()
+    gpm_apps = scan_vpn_only_apps()
     missing = [p for p in gpm_apps if os.path.normpath(p).lower() not in vpn_only]
     return enabled, missing
 
@@ -2161,7 +2245,7 @@ def set_expressvpn_split_mode(enable_gpm_only: bool, log_func=None) -> bool:
             split_ok, missing = get_missing_personal_bypass_apps()
             if split_ok and not missing:
                 return True
-            apps_vpn_only = scan_gpm_vpn_only_apps()
+            apps_vpn_only = scan_vpn_only_apps()
             if not apps_vpn_only:
                 return False
             new_rules = [{"linkTarget": "", "mode": "include", "path": p.replace("\\", "/").strip()} for p in apps_vpn_only if p.strip()]

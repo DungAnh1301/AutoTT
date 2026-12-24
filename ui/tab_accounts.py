@@ -8,7 +8,6 @@ Tab 1: Quản Lý Dàn Kênh TikTok & GPMLogin (`ui/tab_accounts.py`) — v1.2 U
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import os
 from pathlib import Path
@@ -123,53 +122,52 @@ class SyncMetricsWorker(QThread):
         total = len(self.accounts)
         ok_cnt = 0
         fail_cnt = 0
-        if not self.force_gpm and total > 1:
-            done_idx = 0
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                fut_map = {
-                    pool.submit(
-                        tiktok_metrics_collector.sync_account,
+        was_vpn_connected = False
+        if not self.force_gpm:
+            try:
+                from core.vpn_manager import get_current_vpn_status
+                was_vpn_connected = bool(get_current_vpn_status().get("connected"))
+            except Exception:
+                was_vpn_connected = False
+        try:
+            # Tuần tự từng nick: quét ẩn dùng VPN toàn hệ thống của nick nên không chạy song song
+            for idx, acc in enumerate(self.accounts, start=1):
+                if self._stop:
+                    break
+                note = acc.get("gpm_note") or acc.get("phone_note") or f"#{acc['id']}"
+                if self.force_gpm:
+                    self.progress_sig.emit(idx, total, f"Đang đồng bộ {note} ({idx}/{total})...")
+                else:
+                    self.progress_sig.emit(idx, total, f"Đang quét ẩn {note} ({idx}/{total})...")
+                try:
+                    res = tiktok_metrics_collector.sync_account(
                         account_id=acc["id"],
                         gpm_id=acc.get("gpm_id", ""),
-                        close_browser_after=False,
-                        force_gpm=False,
-                    ): acc
-                    for acc in self.accounts
-                }
-                for fut in as_completed(fut_map):
-                    if self._stop:
-                        break
-                    acc = fut_map[fut]
-                    done_idx += 1
-                    note = acc.get("gpm_note") or acc.get("phone_note") or f"#{acc['id']}"
-                    try:
-                        res = fut.result()
-                    except Exception as exc:
-                        res = {"success": False, "message": str(exc)}
-                    if res.get("success"):
-                        ok_cnt += 1
-                    else:
-                        fail_cnt += 1
-                    self.progress_sig.emit(done_idx, total, f"Đã quét {note} ({done_idx}/{total})")
+                        close_browser_after=True,
+                        force_gpm=self.force_gpm,
+                    )
+                except Exception as exc:
+                    res = {"success": False, "message": str(exc)}
+                if isinstance(res, dict) and res.get("success"):
+                    ok_cnt += 1
+                else:
+                    fail_cnt += 1
+                self.progress_sig.emit(idx, total, f"Đã quét {note} ({idx}/{total})")
+        finally:
+            # Quét ẩn tự bật VPN cho nick ngoại -> quét xong trả VPN về trạng thái ban đầu
+            if not self.force_gpm and not was_vpn_connected:
+                try:
+                    from core.vpn_manager import get_current_vpn_status
+                    if get_current_vpn_status().get("connected"):
+                        from core.uploader import vpn_engine
+                        vpn_engine.disconnect_vpn(
+                            vpn_choice="ExpressVPN CLI",
+                            log_signal=lambda s: None,
+                            thread_id=1,
+                        )
+                except Exception:
+                    pass
             self.finished_sig.emit(ok_cnt, fail_cnt)
-            return
-
-        for idx, acc in enumerate(self.accounts, start=1):
-            if self._stop:
-                break
-            note = acc.get("gpm_note") or acc.get("phone_note") or f"#{acc['id']}"
-            self.progress_sig.emit(idx, total, f"Đang đồng bộ {note} ({idx}/{total})...")
-            res = tiktok_metrics_collector.sync_account(
-                account_id=acc["id"],
-                gpm_id=acc.get("gpm_id", ""),
-                close_browser_after=True,
-                force_gpm=self.force_gpm,
-            )
-            if res.get("success"):
-                ok_cnt += 1
-            else:
-                fail_cnt += 1
-        self.finished_sig.emit(ok_cnt, fail_cnt)
 
 
 class AddAccountQuickDialog(QDialog):
@@ -474,6 +472,10 @@ class TabAccounts(QWidget):
         row2.addWidget(btn_vpn_cc)
 
         self.btn_sync = QPushButton("📊 Quét View")
+        self.btn_sync.setToolTip(
+            "Quét ẩn Followers + View 30D bằng HTTP trực tiếp (cookie DB + VPN của nick, KHÔNG mở Chrome/GPM).\n"
+            "Nếu cookie hết hạn -> tự fallback mở GPM Chrome. Quét xong tự ngắt VPN nếu VPN đang tắt trước đó."
+        )
         self.btn_sync.clicked.connect(lambda: self.on_sync_metrics(force_gpm=False))
         row2.addWidget(self.btn_sync)
 

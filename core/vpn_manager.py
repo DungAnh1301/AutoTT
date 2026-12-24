@@ -625,7 +625,7 @@ def ensure_gpm_only_split_tunnel(force_switch_from_bypass: bool = False) -> Dict
     """
     from core.uploader import vpn_engine as v32_vpn
 
-    gpm_apps = v32_vpn.scan_gpm_vpn_only_apps()
+    gpm_apps = v32_vpn.scan_vpn_only_apps()
     reg_ok = v32_vpn.has_expressvpn_networklist_permission()
     split_ok, missing = v32_vpn.get_missing_personal_bypass_apps()
 
@@ -636,7 +636,7 @@ def ensure_gpm_only_split_tunnel(force_switch_from_bypass: bool = False) -> Dict
             "mode": "vpn_only_include_gpm",
             "gpm_cores": gpm_apps,
             "updated": False,
-            "message": f"Đã bật VPN-only chuẩn: CHỈ {len(gpm_apps)} trình duyệt GPM đi qua VPN, toàn bộ máy tính đi mạng VN.",
+            "message": f"Đã bật VPN-only chuẩn: CHỈ {len(gpm_apps)} app GPM/HTTP helper đi qua VPN, toàn bộ máy tính đi mạng VN.",
         }
 
     if not force_switch_from_bypass and not v32_vpn.is_running_as_admin():
@@ -645,7 +645,7 @@ def ensure_gpm_only_split_tunnel(force_switch_from_bypass: bool = False) -> Dict
             "mode": "vpn_only_include_gpm",
             "gpm_cores": gpm_apps,
             "updated": False,
-            "message": f"Phát hiện {len(gpm_apps)} nhân trình duyệt GPM (cần cấp quyền tối ưu 1 lần).",
+            "message": f"Phát hiện {len(gpm_apps)} app GPM/HTTP helper (cần cấp quyền tối ưu 1 lần).",
         }
 
     ok, detail = v32_vpn.grant_expressvpn_networklist_permission_uac()
