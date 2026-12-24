@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v1.3.5",
+    [string]$Version = "v1.3.6",
     [string]$StageRoot = (Join-Path $env:TEMP "AutoTT_portable_stage"),
     [string]$OutZip = "",
     [switch]$SkipBuild,

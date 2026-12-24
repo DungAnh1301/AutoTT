@@ -312,6 +312,9 @@ class TabUpload(QWidget):
         self._batch_paused_midway = False
         self._batch_accumulated_sec = 0.0
         self.custom_outdir = str(OUTPUTS_DIR)
+        self._scan_worker = None
+        self._pending_rescan = False
+        self._scan_done_cbs = []
 
         self.init_ui()
         self.load_settings()
@@ -772,6 +775,8 @@ class TabUpload(QWidget):
                     return
             except RuntimeError:
                 self._scan_worker = None
+        # A new scan is about to start, so any pending rescan request is satisfied by it.
+        self._pending_rescan = False
 
         outdir = self.custom_outdir
         if not silent_log and not getattr(self, "producer_active", False) and not getattr(self, "is_running_batch", False):
@@ -1205,9 +1210,10 @@ class TabUpload(QWidget):
                 self.current_page = 0
             self.render_page()
 
+            # If another scan was requested while this one ran, wait until the worker
+            # thread has fully finished (see _on_scan_worker_finished) instead of calling
+            # scan_outputs() from here while isRunning() may still be True.
             if getattr(self, "_pending_rescan", False):
-                self._pending_rescan = False
-                self.scan_outputs(silent_log=True)
                 return
             cbs = list(getattr(self, "_scan_done_cbs", []))
             self._scan_done_cbs = []
@@ -1218,7 +1224,15 @@ class TabUpload(QWidget):
         w = _ScanWorker(self)
         self._scan_worker = w
         w.done_sig.connect(_on_scanned)
-        w.finished.connect(lambda _w=w: setattr(self, "_scan_worker", None) if getattr(self, "_scan_worker", None) is _w else None)
+
+        def _on_scan_worker_finished(_w=w):
+            if getattr(self, "_scan_worker", None) is _w:
+                self._scan_worker = None
+            if getattr(self, "_pending_rescan", False) and getattr(self, "_scan_worker", None) is None:
+                self._pending_rescan = False
+                QTimer.singleShot(0, lambda: self.scan_outputs(silent_log=True))
+
+        w.finished.connect(_on_scan_worker_finished)
         w.finished.connect(w.deleteLater)
         w.start()
 

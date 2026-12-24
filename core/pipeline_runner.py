@@ -68,6 +68,42 @@ def find_ready_unuploaded_folder_for_note(outputs_root: Path, ma_note: str) -> O
     return None
 
 
+def list_ready_unuploaded_notes(
+    outputs_root: Path,
+    allowed_notes: Optional[set[str]] = None,
+) -> list[str]:
+    """Trả về danh sách mã kênh đang có video thành phẩm chờ GPM đăng (dùng cho log dễ hiểu)."""
+    if not outputs_root.is_dir():
+        return []
+    scope = {str(n).strip().upper() for n in allowed_notes if str(n).strip()} if allowed_notes is not None else None
+    notes: list[str] = []
+    for note_dir in outputs_root.iterdir():
+        if not note_dir.is_dir() or note_dir.name.lower() in ("test_v32", "del_output", "blackbox_diagnostics"):
+            continue
+        note_key = note_dir.name.strip().upper()
+        if scope is not None and note_key not in scope:
+            continue
+        for sub in note_dir.iterdir():
+            if not sub.is_dir() or (sub / "uploaded.txt").exists():
+                continue
+            if any((sub / m).exists() for m in ("CAN_DANG_NHAP_LAI.txt", "MAT_GPM.txt", "LOG_LOI_DANG.txt")):
+                continue
+            if not _has_real_mp4(sub):
+                continue
+            st_f = sub / "render_state.json"
+            ready = True
+            if st_f.is_file():
+                try:
+                    st = json.loads(st_f.read_text(encoding="utf-8"))
+                    ready = str(st.get("status") or "").lower() == "finished"
+                except Exception:
+                    ready = False
+            if ready:
+                notes.append(note_dir.name.strip())
+                break
+    return notes
+
+
 def count_ready_unuploaded_folders(
     outputs_root: Path,
     allowed_notes: Optional[set[str]] = None,
@@ -163,6 +199,7 @@ class AutoTTPipelineWorker(QThread):
                     free_b = min_free_bytes + 1
 
                 ready_cnt = count_ready_unuploaded_folders(OUTPUTS_DIR, allowed_notes=active_notes) if auto_up else 0
+                ready_notes = list_ready_unuploaded_notes(OUTPUTS_DIR, allowed_notes=active_notes) if (auto_up and ready_cnt > 0) else []
                 if free_b >= min_free_bytes and (not auto_up or ready_cnt < max_backlog):
                     if wait_start > 0:
                         waited = time.monotonic() - wait_start
@@ -176,11 +213,21 @@ class AutoTTPipelineWorker(QThread):
                 if free_b < min_free_bytes:
                     self._log(f"⏳ [DELAY Ổ CỨNG] Dung lượng trống còn {free_b / (1024**3):.1f}GB -> Tạm dừng đợi Upload xóa bớt file...")
                 else:
-                    self._log(f"⏳ [DELAY HÀNG ĐỢI] Đang có sẵn {ready_cnt}/{max_backlog} kênh thành phẩm chờ GPM đăng -> Tạm nghỉ 2.5s/nhịp...")
+                    names_txt = ", ".join(ready_notes[:8]) + ("..." if len(ready_notes) > 8 else "")
+                    self._log(
+                        f"⏳ [DELAY HÀNG ĐỢI] Đang có sẵn {ready_cnt}/{max_backlog} kênh thành phẩm chờ GPM đăng"
+                        + (f" ({names_txt})" if names_txt else "")
+                        + " -> Tạm nghỉ 2.5s/nhịp (mở tab Đăng video để xem tiến độ GPM)..."
+                    )
             elif now - last_ping >= 15.0:
                 last_ping = now
                 waited = now - wait_start
-                self._log(f"⏳ [DELAY] Vẫn đang chờ ({waited:.0f}s) — Hàng đợi: {ready_cnt}/{max_backlog}, Trống SSD: {free_b / (1024**3):.1f}GB...")
+                names_txt = ", ".join(ready_notes[:8]) + ("..." if len(ready_notes) > 8 else "")
+                self._log(
+                    f"⏳ [DELAY] Vẫn đang chờ ({waited:.0f}s) — Hàng đợi: {ready_cnt}/{max_backlog}"
+                    + (f" ({names_txt})" if names_txt else "")
+                    + f", Trống SSD: {free_b / (1024**3):.1f}GB..."
+                )
             time.sleep(2.5)
 
     def run(self):

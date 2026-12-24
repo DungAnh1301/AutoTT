@@ -401,7 +401,11 @@ class TestAutoTTPostAudit(unittest.TestCase):
 
     def test_16_backpressure_scoped_and_requires_real_mp4(self):
         import json as _json
-        from core.pipeline_runner import count_ready_unuploaded_folders, find_ready_unuploaded_folder_for_note
+        from core.pipeline_runner import (
+            count_ready_unuploaded_folders,
+            find_ready_unuploaded_folder_for_note,
+            list_ready_unuploaded_notes,
+        )
 
         with tempfile.TemporaryDirectory(prefix="autott_bp_") as tmp:
             root = Path(tmp)
@@ -420,6 +424,7 @@ class TestAutoTTPostAudit(unittest.TestCase):
                 (d / "Part 1.mp4").write_bytes(b"mp4-bytes")
 
             self.assertEqual(count_ready_unuploaded_folders(root), 4)
+            self.assertEqual(sorted(list_ready_unuploaded_notes(root)), ["US-801-1", "US-802-1", "US-803-1", "US-804-1"])
             # Khi chạy riêng nick US-800-1, hàng đợi theo scope của đợt chạy phải bằng 0 (không deadlock)
             self.assertEqual(count_ready_unuploaded_folders(root, allowed_notes={"US-800-1"}), 0)
             self.assertEqual(count_ready_unuploaded_folders(root, allowed_notes={"US-801-1", "US-802-1"}), 2)
@@ -827,6 +832,45 @@ class TestAutoTTPostAudit(unittest.TestCase):
             dialog.close()
             dialog.deleteLater()
             app.processEvents()
+
+    def test_28_upload_scan_pending_rescan_runs_callbacks_after_worker_finishes(self):
+        import json
+        import time
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from ui import tab_upload
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(prefix="autott_scan_rescan_") as tmp:
+            root = Path(tmp) / "outputs"
+            for i in range(1, 5):
+                d = root / f"US-80{i}-1" / f"vid{i}"
+                d.mkdir(parents=True)
+                (d / "render_state.json").write_text(json.dumps({"status": "finished"}), encoding="utf-8")
+                (d / "Part 1.mp4").write_bytes(b"mp4-bytes")
+            cfg = Path(tmp) / "upload_config.json"
+            with (
+                patch.object(tab_upload, "UPLOAD_CFG_FILE", cfg),
+                patch.object(tab_upload, "OUTPUTS_DIR", root),
+                patch.object(tab_upload.v32_vpn, "check_hma_status", return_value=(True, "")),
+                patch.object(tab_upload.db_manager, "get_all_source_groups", return_value=[]),
+                patch.object(tab_upload.db_manager, "get_all_tiktok_accounts", return_value=[]),
+            ):
+                tab = tab_upload.TabUpload()
+                tab.custom_outdir = str(root)
+                hits = []
+                # Bắn nhiều lần quét liên tiếp giống tín hiệu render/ready trong pipeline thật
+                for i in range(4):
+                    tab.scan_outputs(on_done_callback=lambda idx=i: hits.append(idx), silent_log=True)
+                deadline = time.time() + 5.0
+                while time.time() < deadline and len(hits) < 4:
+                    app.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(sorted(hits), [0, 1, 2, 3])
+                self.assertFalse(tab._pending_rescan)
+                self.assertEqual(len(tab.all_folders), 4)
+                tab.deleteLater()
+                app.processEvents()
 
 
 if __name__ == "__main__":
