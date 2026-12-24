@@ -145,6 +145,7 @@ class AutoTTPipelineWorker(QThread):
     channel_ready_signal = Signal(str, str)
     channel_exhausted_signal = Signal(int, str, str)
     finished_signal = Signal(int, int, int)
+    backlog_stall_signal = Signal(int)
 
     def __init__(
         self,
@@ -219,6 +220,7 @@ class AutoTTPipelineWorker(QThread):
                         + (f" ({names_txt})" if names_txt else "")
                         + " -> Tạm nghỉ 2.5s/nhịp (mở tab Đăng video để xem tiến độ GPM)..."
                     )
+                    self.backlog_stall_signal.emit(int(ready_cnt))
             elif now - last_ping >= 15.0:
                 last_ping = now
                 waited = now - wait_start

@@ -51,6 +51,7 @@ from ui.ui_throttler import LogBatchBuffer
 
 class TabRender(QWidget):
     producer_started_signal = Signal(list, str)
+    producer_backlog_signal = Signal()
     producer_channel_started_signal = Signal(str)
     producer_channel_ready_signal = Signal(str)
     producer_finished_signal = Signal()
@@ -642,6 +643,7 @@ class TabRender(QWidget):
         self.worker.progress_signal.connect(self._on_progress)
         self.worker.channel_started_signal.connect(self._on_channel_started)
         self.worker.channel_ready_signal.connect(self._on_channel_ready)
+        self.worker.backlog_stall_signal.connect(self._on_backlog_stall)
         self.worker.finished_signal.connect(self._on_finished)
         self.worker.start()
 
@@ -657,6 +659,10 @@ class TabRender(QWidget):
     def _on_channel_ready(self, ma_note: str, out_folder: str):
         if getattr(self, "_auto_upload_active", False):
             self.producer_channel_ready_signal.emit(ma_note)
+
+    def _on_backlog_stall(self, _ready_cnt: int = 0):
+        if getattr(self, "_auto_upload_active", False):
+            self.producer_backlog_signal.emit()
 
     def stop_pipeline(self):
         if self.worker and self.worker.isRunning():

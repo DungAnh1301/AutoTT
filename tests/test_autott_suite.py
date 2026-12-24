@@ -872,6 +872,140 @@ class TestAutoTTPostAudit(unittest.TestCase):
                 tab.deleteLater()
                 app.processEvents()
 
+    @staticmethod
+    def _make_ready_outputs(root: Path, prefix: str, count: int) -> set:
+        import json
+        for i in range(1, count + 1):
+            d = root / f"{prefix}{i}-1" / f"vid{i}"
+            d.mkdir(parents=True)
+            (d / "render_state.json").write_text(json.dumps({"status": "finished"}), encoding="utf-8")
+            (d / "Part 1.mp4").write_bytes(b"mp4-bytes")
+        return {f"{prefix}{i}-1" for i in range(1, count + 1)}
+
+    def test_32_producer_upload_syncs_stale_outdir_and_starts_upload(self):
+        import json
+        import time
+        from unittest.mock import Mock, patch
+        from PySide6.QtWidgets import QApplication
+        from ui import tab_upload
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(prefix="autott_sync_outdir_") as tmp:
+            root = Path(tmp) / "outputs"
+            root.mkdir(parents=True)
+            stale = Path(tmp) / "old_install" / "outputs"
+            stale.mkdir(parents=True)
+            notes = self._make_ready_outputs(root, "US-81", 2)
+            cfg = Path(tmp) / "upload_config.json"
+            cfg.write_text(json.dumps({"custom_outdir": str(stale)}), encoding="utf-8")
+            started = []
+
+            class FakeWorker:
+                def __init__(self, **kw):
+                    self.kw = kw
+                    self.log_msg = Mock()
+                    self.metrics_saved = Mock()
+                    self.task_done = Mock()
+
+                def start(self):
+                    started.append(self.kw.get("ma_note"))
+
+                def stop(self):
+                    pass
+
+            with (
+                patch.object(tab_upload, "UPLOAD_CFG_FILE", cfg),
+                patch.object(tab_upload, "OUTPUTS_DIR", root),
+                patch.object(tab_upload, "MercedesUploadWorker", FakeWorker),
+                patch.object(tab_upload.v32_vpn, "check_hma_status", return_value=(True, "")),
+                patch.object(tab_upload.v32_vpn, "reset_daily_weights", return_value=None),
+                patch.object(tab_upload.v32_vpn, "load_country_map", return_value={}),
+                patch.object(tab_upload.v32_gpm, "set_tool_main_window", return_value=None),
+                patch.object(tab_upload.v32_gpm, "set_hide_desktop2", return_value=None),
+                patch.object(tab_upload.db_manager, "get_all_source_groups", return_value=[]),
+                patch.object(tab_upload.db_manager, "get_all_tiktok_accounts", return_value=[]),
+            ):
+                tab = tab_upload.TabUpload()
+                tab.load_settings()
+                self.assertEqual(tab.custom_outdir, str(stale))
+                tab.set_producer_active(
+                    True,
+                    allowed_notes=notes,
+                    planned_accounts=[{"gpm_note": n} for n in sorted(notes)],
+                    lot_label="sync-test",
+                )
+                deadline = time.time() + 5.0
+                while time.time() < deadline and not started:
+                    app.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(Path(tab.custom_outdir).resolve(), root.resolve())
+                self.assertEqual(json.loads(cfg.read_text(encoding="utf-8"))["custom_outdir"], str(root))
+                self.assertEqual(started, ["US-811-1"])
+                tab.is_running_batch = False
+                tab.workers.clear()
+                tab.deleteLater()
+                app.processEvents()
+
+    def test_33_backlog_ensure_recovers_when_producer_batch_has_no_workers(self):
+        import time
+        from unittest.mock import Mock, patch
+        from PySide6.QtWidgets import QApplication
+        from ui import tab_upload
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(prefix="autott_backlog_recover_") as tmp:
+            root = Path(tmp) / "outputs"
+            root.mkdir(parents=True)
+            notes = self._make_ready_outputs(root, "US-82", 2)
+            cfg = Path(tmp) / "upload_config.json"
+            started = []
+
+            class FakeWorker:
+                def __init__(self, **kw):
+                    self.kw = kw
+                    self.log_msg = Mock()
+                    self.metrics_saved = Mock()
+                    self.task_done = Mock()
+
+                def start(self):
+                    started.append(self.kw.get("ma_note"))
+
+                def stop(self):
+                    pass
+
+            with (
+                patch.object(tab_upload, "UPLOAD_CFG_FILE", cfg),
+                patch.object(tab_upload, "OUTPUTS_DIR", root),
+                patch.object(tab_upload, "MercedesUploadWorker", FakeWorker),
+                patch.object(tab_upload.v32_vpn, "check_hma_status", return_value=(True, "")),
+                patch.object(tab_upload.v32_vpn, "reset_daily_weights", return_value=None),
+                patch.object(tab_upload.v32_vpn, "load_country_map", return_value={}),
+                patch.object(tab_upload.v32_gpm, "set_tool_main_window", return_value=None),
+                patch.object(tab_upload.v32_gpm, "set_hide_desktop2", return_value=None),
+                patch.object(tab_upload.db_manager, "get_all_source_groups", return_value=[]),
+                patch.object(tab_upload.db_manager, "get_all_tiktok_accounts", return_value=[]),
+            ):
+                tab = tab_upload.TabUpload()
+                tab.custom_outdir = str(root)
+                # Mô phỏng trạng thái kẹt: Render báo hàng đợi đầy nhưng tab Đăng chưa có worker nào.
+                tab.producer_active = True
+                tab._is_pipeline_upload_batch = True
+                tab.producer_allowed_notes = set(notes)
+                tab.is_running_batch = True
+                tab.all_folders = []
+                tab.workers.clear()
+                tab.ensure_producer_upload()
+                deadline = time.time() + 5.0
+                while time.time() < deadline and not started:
+                    app.processEvents()
+                    time.sleep(0.01)
+                self.assertEqual(started, ["US-821-1"])
+                self.assertEqual(len(tab.workers), 1)
+                tab.is_running_batch = False
+                tab.workers.clear()
+                tab.deleteLater()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

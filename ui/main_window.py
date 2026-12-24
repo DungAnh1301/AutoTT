@@ -641,6 +641,7 @@ class MainWindow(QMainWindow):
             inst.producer_started_signal.connect(self._on_producer_started)
             inst.producer_channel_started_signal.connect(self._on_producer_channel_started)
             inst.producer_channel_ready_signal.connect(self._on_producer_channel_ready)
+            inst.producer_backlog_signal.connect(self._on_producer_backlog)
             inst.producer_finished_signal.connect(self._on_producer_finished)
             inst.upload_config_changed_signal.connect(self._on_upload_cfg_changed)
         elif index == 3:
@@ -705,6 +706,11 @@ class MainWindow(QMainWindow):
     def _on_producer_channel_ready(self, ma_note: str):
         up_tab: TabUpload = self._ensure_tab_mounted(3)
         up_tab.notify_producer_channel_ready(ma_note)
+
+    def _on_producer_backlog(self):
+        up_tab: TabUpload = self._ensure_tab_mounted(3)
+        if up_tab is not None and hasattr(up_tab, "ensure_producer_upload"):
+            up_tab.ensure_producer_upload()
 
     def _on_producer_finished(self):
         if 3 in self._tab_instances:

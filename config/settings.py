@@ -51,7 +51,7 @@ DEFAULT_GPM_URL = "http://127.0.0.1:19995"
 
 APP_NAME = "AutoTT"
 APP_SUBTITLE = "YOUTUBE CHANNEL ➔ CLI AI ➔ GPU RENDER ➔ TIKTOK AUTO"
-APP_VERSION = "v1.3.6"
+APP_VERSION = "v1.3.7"
 
 DEFAULT_AI_PROMPT_TEMPLATE = (
     "Original video title: \"{original_title}\"\n"

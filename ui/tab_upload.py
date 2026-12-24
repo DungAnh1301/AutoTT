@@ -314,6 +314,7 @@ class TabUpload(QWidget):
         self.custom_outdir = str(OUTPUTS_DIR)
         self._scan_worker = None
         self._pending_rescan = False
+        self._scan_done_processed = False
         self._scan_done_cbs = []
 
         self.init_ui()
@@ -767,16 +768,16 @@ class TabUpload(QWidget):
             self._scan_done_cbs.append(on_done_callback)
         if not silent_log:
             self._want_verbose_scan_log = True
-        prev_sw = getattr(self, "_scan_worker", None)
-        if prev_sw is not None:
-            try:
-                if prev_sw.isRunning():
-                    self._pending_rescan = True
-                    return
-            except RuntimeError:
-                self._scan_worker = None
+        # Treat any existing worker object as busy, even if its OS thread has already
+        # ended: its queued done/finished signals may not have been delivered yet.
+        # Starting a second scan now would let the old queued done_sig overwrite the
+        # new result and swallow callbacks.
+        if getattr(self, "_scan_worker", None) is not None:
+            self._pending_rescan = True
+            return
         # A new scan is about to start, so any pending rescan request is satisfied by it.
         self._pending_rescan = False
+        self._scan_done_processed = False
 
         outdir = self.custom_outdir
         if not silent_log and not getattr(self, "producer_active", False) and not getattr(self, "is_running_batch", False):
@@ -1135,7 +1136,10 @@ class TabUpload(QWidget):
                         })
                 self_w.done_sig.emit(folders)
 
-        def _on_scanned(folders: List[Dict[str, Any]]):
+        def _on_scanned(folders: List[Dict[str, Any]], _w=None):
+            if _w is not None and getattr(self, "_scan_worker", None) is not _w:
+                return
+            self._scan_done_processed = True
             prev_by_name = {x.get("name"): x for x in getattr(self, "all_folders", []) if x.get("name")}
             seen_names = set()
             for f in folders:
@@ -1223,13 +1227,18 @@ class TabUpload(QWidget):
 
         w = _ScanWorker(self)
         self._scan_worker = w
-        w.done_sig.connect(_on_scanned)
+        w.done_sig.connect(lambda folders, _scan_w=w: _on_scanned(folders, _scan_w))
 
         def _on_scan_worker_finished(_w=w):
-            if getattr(self, "_scan_worker", None) is _w:
-                self._scan_worker = None
-            if getattr(self, "_pending_rescan", False) and getattr(self, "_scan_worker", None) is None:
-                self._pending_rescan = False
+            if getattr(self, "_scan_worker", None) is not _w:
+                return
+            self._scan_worker = None
+            pending_cbs = bool(getattr(self, "_scan_done_cbs", None))
+            need_again = bool(getattr(self, "_pending_rescan", False)) or (
+                pending_cbs and not getattr(self, "_scan_done_processed", False)
+            )
+            self._pending_rescan = False
+            if need_again:
                 QTimer.singleShot(0, lambda: self.scan_outputs(silent_log=True))
 
         w.finished.connect(_on_scan_worker_finished)
@@ -1823,6 +1832,56 @@ class TabUpload(QWidget):
             total = max(total, len(allowed_set))
         return max(1, total)
 
+    def _sync_producer_outdir(self):
+        """Khi chạy Đăng kèm Xào, tab Đăng bắt buộc quét đúng kho outputs của bản AutoTT hiện tại."""
+        expected = str(OUTPUTS_DIR)
+        try:
+            same = os.path.normcase(os.path.abspath(self.custom_outdir)) == os.path.normcase(os.path.abspath(expected))
+        except Exception:
+            same = False
+        if same:
+            return
+        old = str(self.custom_outdir or "")
+        self.custom_outdir = expected
+        try:
+            if hasattr(self, "lbl_kho"):
+                self.lbl_kho.setText(f"Kho: {self.custom_outdir}")
+            self.log(
+                f"⚠️ [ĐỒNG BỘ KHO] Kho Đăng đang trỏ '{old}' (khác kho Render) "
+                f"-> tự chuyển về đúng kho hiện tại: {expected}"
+            )
+            self.save_settings()
+        except Exception:
+            pass
+
+    def ensure_producer_upload(self):
+        """Được gọi khi pipeline bắt đầu chờ hàng đợi: quét lại & chắc chắn tab Đăng đã bật."""
+        if not getattr(self, "producer_active", False):
+            return
+        self._sync_producer_outdir()
+        if self.is_running_batch and self.workers:
+            return
+
+        def _after_ensure_scan():
+            if not getattr(self, "producer_active", False):
+                return
+            if self.is_running_batch and self.workers:
+                return
+            has_ready_item = any(
+                not it.get("planned_placeholder")
+                and not it.get("done")
+                and not it.get("is_rendering")
+                and not it.get("need_login")
+                and not it.get("gpm_missing")
+                and not it.get("error_skipped")
+                for it in self.all_folders
+            )
+            if has_ready_item:
+                self.log("📦 [HÀNG ĐỢI ĐẦY] Đã quét lại kho và tự bắt đầu đăng các kênh thành phẩm...")
+                self.start_stage_1(from_producer=True)
+
+        self.scan_outputs(on_done_callback=_after_ensure_scan, silent_log=True)
+
     def set_producer_active(
         self,
         active: bool,
@@ -1834,6 +1893,7 @@ class TabUpload(QWidget):
         self.producer_active = bool(active)
         if active:
             self._is_pipeline_upload_batch = True
+            self._sync_producer_outdir()
             if allowed_notes is not None:
                 self.producer_allowed_notes = {str(n).strip().upper() for n in allowed_notes if str(n).strip()}
             if planned_accounts is not None:
