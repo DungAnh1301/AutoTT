@@ -590,6 +590,12 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(300, self._perform_update_exit)
 
     def _perform_update_exit(self):
+        # Watchdog: nếu tiến trình cũ kẹt khi thoát, ép thoát sau 15s để nhả khóa file _internal.
+        def _force_exit_after_timeout():
+            import time
+            time.sleep(15)
+            os._exit(0)
+        threading.Thread(target=_force_exit_after_timeout, daemon=True, name="AutoTTUpdateForceExit").start()
         try:
             self.close()
         except Exception:

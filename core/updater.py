@@ -180,10 +180,57 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-try { Wait-Process -Id $ParentPid -Timeout 90 -ErrorAction SilentlyContinue } catch {}
-Start-Sleep -Milliseconds 1000
+$appFull = [System.IO.Path]::GetFullPath($AppDir).TrimEnd('\')
 $work = Join-Path $env:TEMP ("autott_upd_" + [guid]::NewGuid().ToString("N"))
+
+function Stop-AppProcesses {
+    try {
+        $prefix = $appFull + '\'
+        Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
+            if ([int]$_.ProcessId -eq $PID) { return }
+            $ep = [string]$_.ExecutablePath
+            if (-not $ep) { return }
+            try { $epFull = [System.IO.Path]::GetFullPath($ep) } catch { return }
+            if ($epFull.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                try { Stop-Process -Id ([int]$_.ProcessId) -Force -ErrorAction SilentlyContinue } catch {}
+            }
+        }
+    } catch {}
+}
+
+function Move-DirAside([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return "" }
+    $old = $path + ".old_" + [guid]::NewGuid().ToString("N")
+    for ($i = 0; $i -lt 30; $i++) {
+        try {
+            [System.IO.Directory]::Move($path, $old)
+            return $old
+        } catch {
+            if ($i -eq 5 -or $i -eq 15 -or $i -eq 24) { Stop-AppProcesses | Out-Null }
+            Start-Sleep -Milliseconds 1000
+        }
+    }
+    return $null
+}
+
+function Copy-FileWithRetry([string]$srcFile, [string]$dstFile) {
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force -ErrorAction Stop
+            return
+        } catch {
+            if ($i -eq 4 -or $i -eq 10) { Stop-AppProcesses | Out-Null }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    throw "Khong the ghi file: $dstFile"
+}
+
 try {
+    try { [System.IO.Directory]::SetCurrentDirectory($env:TEMP) } catch {}
+    try { Wait-Process -Id $ParentPid -Timeout 30 -ErrorAction SilentlyContinue } catch {}
+    Stop-AppProcesses
+    Start-Sleep -Milliseconds 1200
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $work)
@@ -194,11 +241,39 @@ try {
 
     $newInternal = Join-Path $src '_internal'
     $oldInternal = Join-Path $AppDir '_internal'
+    $aside = ""
+    $overlay = $false
     if (Test-Path -LiteralPath $newInternal) {
         if (Test-Path -LiteralPath $oldInternal) {
-            Remove-Item -LiteralPath $oldInternal -Recurse -Force
+            $aside = Move-DirAside $oldInternal
+            if ($null -eq $aside) {
+                $overlay = $true
+            }
         }
-        Copy-Item -LiteralPath $newInternal -Destination $oldInternal -Recurse -Force
+        try {
+            if (-not $overlay) {
+                Copy-Item -LiteralPath $newInternal -Destination $oldInternal -Recurse -Force
+            } else {
+                # Fallback: ghi de truc tiep vao _internal cu neu khong the doi ten (file dang bi khoa).
+                & robocopy $newInternal $oldInternal /E /IS /NFL /NDL /NJH /NJS /NP /R:15 /W:1 | Out-Null
+                if ($LASTEXITCODE -ge 8) { throw "robocopy _internal loi (exit $LASTEXITCODE)" }
+            }
+        } catch {
+            if ($aside -and -not (Test-Path -LiteralPath $oldInternal)) {
+                try { [System.IO.Directory]::Move($aside, $oldInternal) } catch {}
+            }
+            throw
+        }
+        if ($aside) {
+            for ($i = 0; $i -lt 8; $i++) {
+                try {
+                    Remove-Item -LiteralPath $aside -Recurse -Force -ErrorAction Stop
+                    break
+                } catch {
+                    Start-Sleep -Milliseconds 500
+                }
+            }
+        }
     }
 
     Get-ChildItem -LiteralPath $src -Force | ForEach-Object {
@@ -208,15 +283,22 @@ try {
         $dst = Join-Path $AppDir $_.Name
         if ($_.PSIsContainer) {
             New-Item -ItemType Directory -Force -Path $dst | Out-Null
-            & robocopy $_.FullName $dst /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1 | Out-Null
-            if ($LASTEXITCODE -ge 8) { throw ("robocopy loi: " + $_.Name) }
+            & robocopy $_.FullName $dst /E /IS /NFL /NDL /NJH /NJS /NP /R:15 /W:1 | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw ("robocopy loi: " + $_.Name + " (exit " + $LASTEXITCODE + ")") }
         } else {
-            Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
+            Copy-FileWithRetry $_.FullName $dst
         }
     }
     foreach ($d in $preserve) {
         New-Item -ItemType Directory -Force -Path (Join-Path $AppDir $d) | Out-Null
     }
+    Get-ChildItem -LiteralPath $AppDir -Directory -Filter '_internal.old_*' -ErrorAction SilentlyContinue | ForEach-Object {
+        try { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop } catch {}
+    }
+    try {
+        New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+        Add-Content -LiteralPath (Join-Path $LogDir 'update.log') -Value ("[" + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + "] Portable update OK") -Encoding UTF8
+    } catch {}
 } catch {
     $err = $_.Exception.Message
     try {
