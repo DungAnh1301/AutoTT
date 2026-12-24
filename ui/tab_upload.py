@@ -282,6 +282,8 @@ class MercedesUploadWorker(QThread):
 
             if result == "NEED_LOGIN":
                 self.task_done.emit(False, f"NEED_LOGIN:{self.ma_note}", self.slot_idx, self.target_item)
+            elif result == "CHROME_CRASHED":
+                self.task_done.emit(False, f"CHROME_CRASHED:{self.ma_note}", self.slot_idx, self.target_item)
             elif result is True or result == "SUCCESS":
                 self.task_done.emit(True, f"✅ Đăng xong {self.ma_note}!", self.slot_idx, self.target_item)
             else:
@@ -1161,6 +1163,8 @@ class TabUpload(QWidget):
                                 f[k_keep] = prev[k_keep]
                     if "upload_retries" in prev:
                         f["upload_retries"] = prev["upload_retries"]
+                    if "chrome_crash_retries" in prev:
+                        f["chrome_crash_retries"] = prev["chrome_crash_retries"]
 
             # Luôn giữ lại các kênh đã đăng xong trong ca hiện tại ở cuối bảng (mờ đi) giống v32 Pro
             for nm, prev in prev_by_name.items():
@@ -2081,6 +2085,21 @@ class TabUpload(QWidget):
                 self._mark_error(item, "CAN_DANG_NHAP_LAI.txt", "need_login", msg)
                 if not quiet_pipeline_tele:
                     _send_tele(f"⚠️ <b>[CẦN LOGIN - KÊNH {cur_idx_try}/{tot_ch}]</b> Note: <code>{ma_note}</code>")
+            elif "CHROME_CRASHED" in msg:
+                # [PORT TOOL UP XÀO] Chrome/Driver bị đóng đột ngột: mở lại GPM và chạy nối tiếp từ Part đang dở
+                # nhờ sổ tiến độ TIEN_DO_DANG_VIDEO.json, tuyệt đối không đổi VPN oan.
+                c_retries = int(item.get("chrome_crash_retries", 0)) if item else 0
+                if item and c_retries < 2:
+                    item["chrome_crash_retries"] = c_retries + 1
+                    self.log(f"🔄 [MỞ LẠI CHROME GPM {c_retries + 1}/3] Chrome/Driver bị đóng giữa chừng -> Mở lại '{ma_note}' chạy nối tiếp tiến độ (giữ nguyên VPN)...")
+                else:
+                    self._mark_error(item, "LOG_LOI_DANG.txt", "error_skipped", f"{msg} (Chrome sập 3 lần liên tiếp)")
+                    if not quiet_pipeline_tele:
+                        _send_tele(
+                            f"❌ <b>[LỖI CHROME SẬP - KÊNH {cur_idx_try}/{tot_ch}]</b> Note: <code>{ma_note}</code>\n"
+                            f"• Chi tiết: {msg}\n"
+                            f"• Thời gian thử: <b>{dur_str}</b>"
+                        )
             else:
                 retries = int(item.get("upload_retries", 0)) if item else 0
                 if item and retries < 2:
@@ -2117,6 +2136,7 @@ class TabUpload(QWidget):
             item.pop("current_part", None)
             item.pop("saved_parts", None)
             item.pop("upload_retries", None)
+            item.pop("chrome_crash_retries", None)
             item.pop("error_skipped", None)
             item.pop("error_reason", None)
         done_in_scope = sum(

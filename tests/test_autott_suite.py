@@ -1006,6 +1006,143 @@ class TestAutoTTPostAudit(unittest.TestCase):
                 tab.deleteLater()
                 app.processEvents()
 
+    def test_34_browser_crash_guard_and_fast_local_http(self):
+        from types import SimpleNamespace
+        from core.uploader import tiktok_studio as ts
+
+        class FakeCfg:
+            remote_server_addr = "http://localhost:9222"
+
+        class FakeConn:
+            def __init__(self):
+                self.connection_pool_kw = {"timeout": 99}
+                self.cleared = False
+
+            def clear(self):
+                self.cleared = True
+
+        class FakeCE:
+            def __init__(self):
+                self._client_config = FakeCfg()
+                self._url = "http://localhost:9222"
+                self._conn = FakeConn()
+
+            def execute(self, command, params=None):
+                if command in ("quit", "deleteSession"):
+                    return {"value": None}
+                raise RuntimeError(
+                    "Max retries exceeded with url: /session "
+                    "(Caused by NewConnectionError: [WinError 10061] No connection could be made)"
+                )
+
+        driver = SimpleNamespace(command_executor=FakeCE())
+        ts.tune_driver_fast_local_http(driver)
+        ce = driver.command_executor
+        self.assertEqual(ce._client_config.remote_server_addr, "http://127.0.0.1:9222")
+        self.assertEqual(ce._url, "http://127.0.0.1:9222")
+        retries = ce._conn.connection_pool_kw["retries"]
+        self.assertEqual(retries.total, 0)
+        self.assertTrue(ce._conn.cleared)
+        self.assertEqual(ce.execute("quit", {}), {"value": None})
+
+        ts.arm_driver_crash_abort(driver, debug_port=9222)
+        with self.assertRaises(ts.TikTokBrowserCrashedError):
+            ce.execute("get", {})
+        self.assertTrue(getattr(driver, "_disarm_crash_guard", False))
+        self.assertTrue(ts.is_dead_driver_exception(Exception("invalid session id")))
+        self.assertTrue(ts.is_dead_driver_exception(RuntimeError("chrome not reachable")))
+        self.assertFalse(ts.is_dead_driver_exception(RuntimeError("some unrelated timeout")))
+
+    def test_35_chrome_crashed_retries_keep_vpn_and_clear_on_success(self):
+        import time
+        from unittest.mock import Mock, patch
+        from PySide6.QtWidgets import QApplication
+        from ui import tab_upload
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(prefix="autott_chrome_crash_") as tmp:
+            root = Path(tmp) / "outputs"
+            d1 = root / "US-83-1" / "vid"
+            d1.mkdir(parents=True)
+            cfg = Path(tmp) / "upload_config.json"
+            with (
+                patch.object(tab_upload, "UPLOAD_CFG_FILE", cfg),
+                patch.object(tab_upload, "OUTPUTS_DIR", root),
+                patch.object(tab_upload.TabUpload, "scan_outputs", lambda self, *a, **k: None),
+                patch.object(tab_upload.v32_vpn, "check_hma_status", return_value=(True, "")),
+                patch.object(tab_upload.v32_vpn, "load_country_map", return_value={}),
+                patch.object(tab_upload.db_manager, "get_all_source_groups", return_value=[]),
+                patch.object(tab_upload.db_manager, "get_all_tiktok_accounts", return_value=[]),
+            ):
+                tab = tab_upload.TabUpload()
+                tab.custom_outdir = str(root)
+                tab.is_running_batch = False
+                item = {
+                    "name": "US-83-1",
+                    "path": str(d1),
+                    "in_progress": True,
+                    "_upload_started_ts": time.monotonic(),
+                    "so_part": 1,
+                }
+                tab.all_folders = [item]
+                tab.log = Mock()
+                tab.render_page = Mock()
+                tab._sort_folders = Mock()
+                tab._mark_error = Mock()
+                tele = Mock()
+                mark_vpn = Mock()
+
+                with (
+                    patch.object(tab_upload, "_send_tele", tele),
+                    patch.object(tab_upload.db_manager, "find_account_by_note", return_value={}),
+                    patch.object(tab_upload.v32_vpn, "mark_current_vpn_failed", mark_vpn),
+                ):
+                    tab.on_worker_finished(False, "CHROME_CRASHED:US-83-1", 1, item)
+                    self.assertEqual(item.get("chrome_crash_retries"), 1)
+                    tab._mark_error.assert_not_called()
+                    mark_vpn.assert_not_called()
+
+                    tab.on_worker_finished(False, "CHROME_CRASHED:US-83-1", 1, item)
+                    self.assertEqual(item.get("chrome_crash_retries"), 2)
+                    tab._mark_error.assert_not_called()
+                    mark_vpn.assert_not_called()
+
+                    tab.on_worker_finished(False, "CHROME_CRASHED:US-83-1", 1, item)
+                    tab._mark_error.assert_called_once()
+                    args = tab._mark_error.call_args[0]
+                    self.assertEqual(args[1], "LOG_LOI_DANG.txt")
+                    self.assertEqual(args[2], "error_skipped")
+                    mark_vpn.assert_not_called()
+                    tele.assert_called_once()
+
+                d2 = root / "US-84-1" / "vid2"
+                d2.mkdir(parents=True)
+                (d2 / "Part 1.mp4").write_bytes(b"mp4")
+                item2 = {
+                    "name": "US-84-1",
+                    "path": str(d2),
+                    "in_progress": True,
+                    "chrome_crash_retries": 2,
+                    "so_part": 1,
+                    "_upload_started_ts": time.monotonic(),
+                }
+                tab.all_folders = [item2]
+                tab._mark_error = Mock()
+                tab._get_batch_total_channels = Mock(return_value=1)
+                tab._resolve_channel_avatar_path = Mock(return_value="")
+                with (
+                    patch.object(tab_upload, "_send_tele", Mock()),
+                    patch.object(tab_upload.db_manager, "find_account_by_note", return_value={}),
+                    patch.object(tab_upload.db_manager, "mark_job_completed_by_folder", return_value=False),
+                    patch.object(tab_upload.db_manager, "mark_account_uploaded_today", Mock()),
+                    patch.object(tab_upload.v32_vpn, "get_current_vpn_tele_status", return_value=""),
+                ):
+                    tab.on_worker_finished(True, "✅ Đăng xong US-84-1!", 1, item2)
+                self.assertTrue(item2.get("done"))
+                self.assertNotIn("chrome_crash_retries", item2)
+                tab.deleteLater()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

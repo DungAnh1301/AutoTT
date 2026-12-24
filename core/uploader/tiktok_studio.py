@@ -112,6 +112,99 @@ class TikTokVpnStalledError(Exception):
     pass
 
 
+class TikTokBrowserCrashedError(BaseException):
+    """Ngoại lệ cấp BaseException khi cổng Chrome/ChromeDriver sập đột ngột (WinError 10061 / InvalidSessionId).
+
+    Kế thừa BaseException để xuyên thẳng qua hàng trăm khối 'except Exception: pass' bên trong vòng lặp Part,
+    thoát ngay trong ~2s thay vì treo 12-15 phút retry trên socket chết (port từ Tool Up Xào).
+    """
+    pass
+
+
+_DEAD_DRIVER_TOKENS = (
+    "winerror 10061",
+    "errno 111",
+    "connection refused",
+    "failed to establish a new connection",
+    "newconnectionerror",
+    "invalid session id",
+    "invalidsessionid",
+    "chrome not reachable",
+    "disconnected: not connected to devtools",
+    "disconnected: unable to receive message from renderer",
+    "target window already closed",
+    "no such window: target window already closed",
+)
+
+
+def is_dead_driver_exception(exc, debug_port=None) -> bool:
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    if any(tok in msg for tok in _DEAD_DRIVER_TOKENS):
+        return True
+    if debug_port and ("max retries exceeded" in msg or "winerror 10054" in msg or "connection reset" in msg):
+        import socket as _sock
+        try:
+            with _sock.create_connection(("127.0.0.1", int(str(debug_port).split(":")[-1])), timeout=0.35):
+                return False
+        except OSError:
+            return True
+    return False
+
+
+def tune_driver_fast_local_http(driver) -> None:
+    """Ép Selenium RemoteConnection dùng 127.0.0.1 (bỏ qua ::1 IPv6 2s timeout) và tắt urllib3 Retry(3) mặc định
+    để khi gpmdriver/chromedriver chết thì fail ngay trong ~2s thay vì 82s mỗi lệnh (port từ Tool Up Xào)."""
+    try:
+        import urllib3 as _u3
+        ce = getattr(driver, "command_executor", None)
+        if ce is None:
+            return
+        cfg = getattr(ce, "_client_config", None)
+        if cfg is not None:
+            addr = getattr(cfg, "remote_server_addr", "") or ""
+            if "://localhost:" in addr:
+                cfg.remote_server_addr = addr.replace("://localhost:", "://127.0.0.1:")
+        url_attr = getattr(ce, "_url", None)
+        if isinstance(url_attr, str) and "://localhost:" in url_attr:
+            ce._url = url_attr.replace("://localhost:", "://127.0.0.1:")
+        conn = getattr(ce, "_conn", None)
+        if conn is not None and hasattr(conn, "connection_pool_kw"):
+            conn.connection_pool_kw["retries"] = _u3.Retry(total=0, connect=0, read=0, redirect=0)
+            conn.connection_pool_kw["timeout"] = _u3.Timeout(connect=2.0, read=55.0)
+            try:
+                conn.clear()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def arm_driver_crash_abort(driver, debug_port=None) -> None:
+    """Bọc command_executor.execute: ngay khi phát hiện Chrome/Driver đã đóng cổng, ném TikTokBrowserCrashedError
+    để thoát tức thì ra biên ngoài cùng (không retry 3 lần trên trình duyệt đã chết) (port từ Tool Up Xào)."""
+    try:
+        ce = getattr(driver, "command_executor", None)
+        if ce is None or getattr(ce, "_crash_abort_armed", False):
+            return
+        orig_execute = ce.execute
+
+        def _guarded_execute(driver_command, params=None):
+            try:
+                return orig_execute(driver_command, params)
+            except Exception as exc:
+                if driver_command in ("quit", "deleteSession") or getattr(driver, "_disarm_crash_guard", False):
+                    raise
+                if is_dead_driver_exception(exc, debug_port=debug_port):
+                    setattr(driver, "_disarm_crash_guard", True)
+                    raise TikTokBrowserCrashedError(f"Cổng điều khiển Chrome/Driver đã đóng ({exc})") from exc
+                raise
+
+        ce.execute = _guarded_execute
+        ce._crash_abort_armed = True
+    except Exception:
+        pass
+
+
 def check_is_tiktok_login(driver):
 
 
@@ -1454,6 +1547,7 @@ def ensure_tiktok_studio_tab(driver, write_log=None):
     try:
         try:
             driver.set_page_load_timeout(35)
+            tune_driver_fast_local_http(driver)
         except Exception:
             pass
         # ⚡ Dập tắt ngay tab cũ dở dang của GPM nếu đang bị xoay vòng
@@ -1749,6 +1843,7 @@ def start_upload_process(port, folder_path, log_func=None, driver_path=None, ma_
 
 
         driver.set_page_load_timeout(35)
+        tune_driver_fast_local_http(driver)
 
 
     except Exception as e_driver:
@@ -1786,6 +1881,8 @@ def start_upload_process(port, folder_path, log_func=None, driver_path=None, ma_
 
     try:
 
+
+        arm_driver_crash_abort(driver, debug_port=clean_port)
 
         try:
 
@@ -4315,6 +4412,7 @@ def start_upload_process(port, folder_path, log_func=None, driver_path=None, ma_
 
 
                     wait_state = None
+                    _logged_finish_grace = False
 
 
                     while True:
@@ -4358,13 +4456,13 @@ def start_upload_process(port, folder_path, log_func=None, driver_path=None, ma_
                                 last_mb_progress_time = time.time()
 
 
-                        # 🛑 CHUẨN YÊU CẦU: Nếu đang nạp mà DỪNG CHẠY MB / % SUỐT 120 GIÂY (2 PHÚT) -> ĐỔI VPN NGAY!
+                        # 🛑 [PORT TOOL UP XÀO] Đang nạp mà DỪNG CHẠY MB / % SUỐT 45 GIÂY -> ĐỔI VPN NGAY!
 
 
                         stalled_mb_time = time.time() - last_mb_progress_time
 
 
-                        if not is_up_done and is_running_percent and last_mb_val is not None and stalled_mb_time >= 120:
+                        if not is_up_done and is_running_percent and last_mb_val is not None and stalled_mb_time >= 45:
 
 
                             mb_info_str = f" tại {last_mb_val}MB" if current_mb is not None else f" tại {last_mb_val}%"
@@ -4373,7 +4471,7 @@ def start_upload_process(port, folder_path, log_func=None, driver_path=None, ma_
                             write_log(
 
 
-                                f"⚠️ [LỖI MẠNG / VPN NGHẼN] Part {i+1}: Tiến trình upload bị đơ{mb_info_str} suốt 120s (2 phút) không tăng! "
+                                f"⚠️ [LỖI MẠNG / VPN NGHẼN] Part {i+1}: Tiến trình upload bị đơ{mb_info_str} suốt 45s không tăng! "
 
 
                                 f"Xác định VPN bị nghẽn mạng -> Tắt Chrome và đổi IP VPN khác để chạy tiếp từ Part {i+1} đến hết..."
@@ -4397,16 +4495,45 @@ def start_upload_process(port, folder_path, log_func=None, driver_path=None, ma_
                             raise TikTokVpnStalledError(
 
 
-                                f"Part {i+1} upload bị đứng im{mb_info_str} suốt 120s do VPN lag."
+                                f"Part {i+1} upload bị đứng im{mb_info_str} suốt 45s do VPN lag."
 
 
                             )
 
 
-                        # 🛑 Phao cứu sinh tối đa: Quá 5 phút mà kiểm tra upload vẫn còn chạy % (chưa hiện thành công)
+                        # ⚡ [PORT TOOL UP XÀO] CẮT SỚM KHI VPN QUÁ RÙA: Sau 90 giây mà upload mới < 20% -> Cắt sớm ngay, nhảy sang VPN dự phòng
+                        if not is_up_done and is_running_percent and elapsed >= 90 and current_pct is not None and float(current_pct) < 20.0:
+                            write_log(
+                                f"⚠️ [CẮT SỚM VPN RÙA] Part {i+1}: Đã chạy {elapsed:.0f}s nhưng mới đạt {float(current_pct):.1f}% (< 20%)! "
+                                f"Xác định cụm VPN đang bị bóp băng thông -> Đóng Chrome & nhảy sang VPN dự phòng ngay..."
+                            )
+                            try:
+                                from core.uploader import vpn_engine as vpn_manager
+                                vpn_manager.mark_current_vpn_failed(write_log)
+                            except Exception:
+                                pass
+                            raise TikTokVpnStalledError(
+                                f"Part {i+1} upload quá chậm ({float(current_pct):.1f}% sau {elapsed:.0f}s) -> Đổi sang VPN dự phòng."
+                            )
 
-
-                        if elapsed > 300:
+                        # 🛑 Phao cứu sinh tối đa: Quá 5 phút mà kiểm tra upload vẫn còn chạy %
+                        # (nếu đã >= 75% và đang tăng đều thì gia hạn thêm tối đa 90s để chốt nốt 100%)
+                        _in_finish_grace = (
+                            not is_up_done
+                            and elapsed > 300
+                            and elapsed <= 390
+                            and current_pct is not None
+                            and float(current_pct) >= 75.0
+                            and stalled_mb_time < 25
+                        )
+                        if _in_finish_grace:
+                            if not _logged_finish_grace:
+                                _logged_finish_grace = True
+                                write_log(
+                                    f"⏳ [GIA HẠN CHỐT ĐƠN] Part {i+1} đã đạt {float(current_pct):.1f}% và đang chạy đều -> "
+                                    f"Gia hạn thêm tối đa 90s để chốt nốt 100%!"
+                                )
+                        elif elapsed > 300:
                             if is_up_done:
                                 break
                             if not is_up_done:
@@ -6279,6 +6406,30 @@ def start_upload_process(port, folder_path, log_func=None, driver_path=None, ma_
 
 
         return _finish_successful_upload(ma_note, driver, write_log, insights)
+
+
+    except TikTokBrowserCrashedError as e:
+
+
+        write_log(f"💥 [CHROME/DRIVER SẬP ĐỘT NGỘT] {e} -> Thoát ngay để mở lại GPM chạy nối tiếp từ Part đang dở!")
+
+
+        try:
+
+
+            setattr(driver, "_disarm_crash_guard", True)
+
+
+            driver.quit()
+
+
+        except Exception:
+
+
+            pass
+
+
+        return "CHROME_CRASHED"
 
 
     except TikTokLoginRequiredError as e:
