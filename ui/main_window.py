@@ -26,7 +26,6 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
-    QProgressDialog,
     QPushButton,
     QStackedWidget,
     QVBoxLayout,
@@ -125,13 +124,15 @@ class MainWindow(QMainWindow):
         self._update_check_worker = None
         self._update_download_worker = None
         self._release_info = None
-        self._update_prompted_version = ""
+        self._pending_update = None
+        self._pending_update_timer = None
         self._updating_install = False
 
         if "unittest" not in sys.modules:
             QTimer.singleShot(600, self._check_vpn_optimization_on_startup)
             if os.environ.get("AUTOTT_NO_UPDATE_CHECK") != "1":
-                QTimer.singleShot(3500, lambda: self._maybe_auto_check_update(manual=False))
+                # Kiểm tra GitHub Releases ngay khi mở app; có bản mới sẽ tự tải, cài và khởi động lại.
+                QTimer.singleShot(2500, lambda: self._maybe_auto_check_update(manual=False))
                 self.update_timer = QTimer(self)
                 self.update_timer.timeout.connect(lambda: self._maybe_auto_check_update(manual=False))
                 self.update_timer.start(6 * 60 * 60 * 1000)
@@ -192,6 +193,12 @@ class MainWindow(QMainWindow):
             self.status_timer.stop()
         if hasattr(self, "update_timer") and self.update_timer.isActive():
             self.update_timer.stop()
+        pending_timer = getattr(self, "_pending_update_timer", None)
+        if pending_timer is not None:
+            try:
+                pending_timer.stop()
+            except Exception:
+                pass
         if self._is_thread_running(getattr(self, "_update_check_worker", None)):
             self._safe_wait_or_detach_thread(self._update_check_worker, 1500)
         dl_w = getattr(self, "_update_download_worker", None)
@@ -383,38 +390,66 @@ class MainWindow(QMainWindow):
         if up_inst is not None:
             if getattr(up_inst, "is_running_batch", False):
                 return True
+            if getattr(up_inst, "producer_active", False):
+                return True
             if getattr(up_inst, "workers", None):
                 return True
         return False
+
+    def _set_update_button_style(self, mode: str = "idle"):
+        if mode == "ready":
+            self.btn_update.setStyleSheet(
+                "font-size: 11px; font-weight: 800; color: #052e16; background: #34d399; "
+                "border: 1px solid #10b981; border-radius: 5px; padding: 5px 6px;"
+            )
+        elif mode == "busy":
+            self.btn_update.setStyleSheet(
+                "font-size: 11px; font-weight: 700; color: #fbbf24; background: #2b1d0a; "
+                "border: 1px solid #78350f; border-radius: 5px; padding: 5px 6px;"
+            )
+        else:
+            self.btn_update.setStyleSheet(
+                "font-size: 11px; font-weight: 700; color: #38bdf8; background: #0f1c2b; "
+                "border: 1px solid #1e3a5f; border-radius: 5px; padding: 5px 6px;"
+            )
 
     def _set_update_button_idle(self):
         self.btn_update.setEnabled(True)
         if self._release_info and self._release_info.get("has_update"):
             latest = self._release_info.get("latest_version") or "mới"
             self.btn_update.setText(f"⬆️ Cập nhật {latest}")
+            self._set_update_button_style("ready")
         else:
             self.btn_update.setText("🔄 Kiểm tra cập nhật")
-            self.btn_update.setStyleSheet(
-                "font-size: 11px; font-weight: 700; color: #38bdf8; background: #0f1c2b; "
-                "border: 1px solid #1e3a5f; border-radius: 5px; padding: 5px 6px;"
-            )
+            self._set_update_button_style("idle")
+
+    def _update_in_progress(self, include_check: bool = True) -> bool:
+        if getattr(self, "_updating_install", False):
+            return True
+        if getattr(self, "_pending_update", None) is not None:
+            return True
+        if include_check and self._is_thread_running(getattr(self, "_update_check_worker", None)):
+            return True
+        if self._is_thread_running(getattr(self, "_update_download_worker", None)):
+            return True
+        return False
 
     def _maybe_auto_check_update(self, manual: bool = False):
         if not manual:
             s = load_app_settings()
             if not bool(s.get("auto_update_check", True)):
                 return
+        if self._update_in_progress():
+            return
         self.check_for_updates(manual=manual)
 
     def check_for_updates(self, manual: bool = False):
-        if self._is_thread_running(getattr(self, "_update_check_worker", None)):
-            if manual:
-                self.btn_update.setText("⏳ Đang kiểm tra...")
-                self.btn_update.setEnabled(False)
+        if self._update_in_progress():
             return
         if manual:
             self.btn_update.setEnabled(False)
             self.btn_update.setText("⏳ Đang kiểm tra...")
+            self._set_update_button_style("busy")
         w = _UpdateCheckWorker(self)
         self._update_check_worker = w
         w.done_sig.connect(lambda res, m=manual: self._on_update_check_done(res, m))
@@ -423,7 +458,6 @@ class MainWindow(QMainWindow):
         w.start()
 
     def _on_update_check_done(self, res: dict, manual: bool = False):
-        self.btn_update.setEnabled(True)
         if not res.get("ok"):
             self._set_update_button_idle()
             if manual:
@@ -433,14 +467,11 @@ class MainWindow(QMainWindow):
         self._release_info = res
         if res.get("has_update"):
             latest = str(res.get("latest_version") or "")
-            self.btn_update.setText(f"⬆️ Cập nhật {latest}")
-            self.btn_update.setStyleSheet(
-                "font-size: 11px; font-weight: 800; color: #052e16; background: #34d399; "
-                "border: 1px solid #10b981; border-radius: 5px; padding: 5px 6px;"
-            )
-            if latest and latest != self._update_prompted_version:
-                self._update_prompted_version = latest
-                self._prompt_update(res)
+            self.btn_update.setEnabled(False)
+            self.btn_update.setText(f"⬆️ Có bản mới {latest}")
+            self._set_update_button_style("ready")
+            # Giống ReviewVideo Pro: tự động tải + cài + khởi động lại, không hỏi xác nhận.
+            self.start_update_install(res, manual=manual)
             return
 
         self._set_update_button_idle()
@@ -448,110 +479,115 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "AutoTT", f"Bạn đang dùng bản mới nhất ({APP_VERSION}).")
 
     def _on_update_button_clicked(self):
+        if getattr(self, "_pending_update", None) is not None:
+            self._try_apply_pending_update()
+            return
+        if self._update_in_progress():
+            return
         if self._release_info and self._release_info.get("has_update"):
-            self._prompt_update(self._release_info)
+            self.start_update_install(self._release_info, manual=True)
         else:
             self.check_for_updates(manual=True)
 
-    def _prompt_update(self, info: dict):
-        latest = str(info.get("latest_version") or "")
-        notes = str(info.get("notes") or "").strip()
-        if len(notes) > 900:
-            notes = notes[:900].rstrip() + "..."
-        if is_portable_install():
-            action_desc = "AutoTT sẽ tự tải gói portable mới, cài đặt và khởi động lại."
-        else:
-            action_desc = "AutoTT sẽ chạy git pull --ff-only, cập nhật thư viện và khởi động lại."
-        msg = (
-            f"Có bản cập nhật mới: {latest} (hiện tại: {APP_VERSION}).\n\n"
-            + (f"{notes}\n\n" if notes else "")
-            + action_desc
-        )
-        box = QMessageBox(self)
-        box.setWindowTitle("Có bản cập nhật mới")
-        box.setIcon(QMessageBox.Information)
-        box.setText(f"AutoTT {latest} đã sẵn sàng.")
-        box.setInformativeText(msg)
-        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-        box.button(QMessageBox.Yes).setText("Cập nhật ngay")
-        box.button(QMessageBox.No).setText("Để sau")
-        box.setDefaultButton(QMessageBox.Yes)
-        if box.exec() == QMessageBox.Yes:
-            self.start_update_install(info)
-
-    def start_update_install(self, info: dict):
-        if self._has_active_jobs():
-            QMessageBox.warning(
-                self,
-                "Đang chạy tác vụ",
-                "AutoTT đang Render hoặc Upload. Hãy dừng tác vụ trước khi cập nhật để tránh mất dữ liệu.",
-            )
+    def start_update_install(self, info: dict, manual: bool = False):
+        if self._update_in_progress(include_check=False):
             return
         if not is_portable_install():
-            self._begin_update_restart(None, info)
+            # Bản chạy mã nguồn: không cần tải ZIP, chạy git pull rồi khởi động lại.
+            self._queue_or_apply_update(None, info)
             return
         url = str(info.get("download_url") or "")
         if not url:
-            QMessageBox.warning(self, "Thiếu gói cập nhật", "GitHub Release này không có file ZIP portable đính kèm.")
+            self._set_update_button_idle()
+            if manual:
+                QMessageBox.warning(self, "Thiếu gói cập nhật", "GitHub Release này không có file ZIP portable đính kèm.")
             return
-        asset_name = str(info.get("asset_name") or f"AutoTT-Portable-{info.get('latest_version', 'new')}-win64.zip")
+        latest = str(info.get("latest_version") or "")
+        asset_name = str(info.get("asset_name") or f"AutoTT-Portable-{latest or 'new'}-win64.zip")
         dest = TEMP_DIR / asset_name
-        dlg = QProgressDialog(f"Đang tải bản cập nhật {info.get('latest_version', '')}...", "Hủy", 0, 100, self)
-        dlg.setWindowTitle("Cập nhật AutoTT")
-        dlg.setWindowModality(Qt.ApplicationModal)
-        dlg.setMinimumDuration(0)
-        dlg.setAutoClose(False)
-        dlg.setAutoReset(False)
-        dlg.setValue(0)
-        dlg.show()
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText(f"⏳ Đang tải {latest}...")
+        self._set_update_button_style("busy")
 
         w = _UpdateDownloadWorker(url, str(dest), self)
         self._update_download_worker = w
-        dlg.canceled.connect(w.cancel)
-        w.progress_sig.connect(lambda pct, done, total, d=dlg: self._on_update_progress(d, pct, done, total))
-        w.done_sig.connect(lambda res, d=dlg, inf=info: self._on_update_download_done(res, d, inf))
+        info = dict(info)
+        info["_manual"] = bool(manual)
+        w.progress_sig.connect(self._on_update_progress)
+        w.done_sig.connect(lambda res, inf=info: self._on_update_download_done(res, inf))
         w.finished.connect(lambda _w=w: setattr(self, "_update_download_worker", None) if getattr(self, "_update_download_worker", None) is _w else None)
         w.finished.connect(w.deleteLater)
         w.start()
 
-    def _on_update_progress(self, dlg: QProgressDialog, pct: int, done: int, total: int):
+    def _on_update_progress(self, pct: int, done: int, total: int):
         try:
-            dlg.setValue(max(0, min(100, int(pct))))
-            mb_done = done / (1024 * 1024)
+            if getattr(self, "_updating_install", False):
+                return
+            latest = str((self._release_info or {}).get("latest_version") or "")
             if total > 0:
-                dlg.setLabelText(f"Đang tải bản cập nhật... {pct}% ({mb_done:.1f}/{total / (1024 * 1024):.1f} MB)")
+                self.btn_update.setText(f"⏳ Đang tải {latest}... {int(pct)}%".replace("  ", " "))
             else:
-                dlg.setLabelText(f"Đang tải bản cập nhật... {mb_done:.1f} MB")
+                mb_done = done / (1024 * 1024)
+                self.btn_update.setText(f"⏳ Đang tải {latest}... {mb_done:.1f} MB".replace("  ", " "))
         except Exception:
             pass
 
-    def _on_update_download_done(self, res: dict, dlg: QProgressDialog, info: dict):
-        try:
-            dlg.close()
-            dlg.deleteLater()
-        except Exception:
-            pass
+    def _on_update_download_done(self, res: dict, info: dict):
         self._update_download_worker = None
         if not res.get("success"):
             err = str(res.get("error") or "Tải bản cập nhật thất bại.")
-            if "hủy" not in err.lower():
+            self._set_update_button_idle()
+            if info.get("_manual") and "hủy" not in err.lower():
                 QMessageBox.warning(self, "Tải cập nhật thất bại", err)
             return
-        self._begin_update_restart(str(res.get("file_path") or ""), info)
+        self._queue_or_apply_update(str(res.get("file_path") or ""), info)
+
+    def _queue_or_apply_update(self, zip_path, info: dict):
+        if getattr(self, "_updating_install", False):
+            return
+        latest = str(info.get("latest_version") or "mới")
+        if self._has_active_jobs():
+            self._pending_update = (zip_path, info)
+            self.btn_update.setEnabled(True)
+            self.btn_update.setText(f"⏳ Xong job sẽ lên {latest}")
+            self._set_update_button_style("busy")
+            if self._pending_update_timer is None:
+                self._pending_update_timer = QTimer(self)
+                self._pending_update_timer.timeout.connect(self._try_apply_pending_update)
+            self._pending_update_timer.start(3000)
+            return
+        self._begin_update_restart(zip_path, info)
+
+    def _try_apply_pending_update(self):
+        pending = getattr(self, "_pending_update", None)
+        if pending is None:
+            timer = getattr(self, "_pending_update_timer", None)
+            if timer is not None:
+                timer.stop()
+            return
+        if self._has_active_jobs() or getattr(self, "_updating_install", False):
+            return
+        self._pending_update = None
+        timer = getattr(self, "_pending_update_timer", None)
+        if timer is not None:
+            timer.stop()
+        zip_path, info = pending
+        self._begin_update_restart(zip_path, info)
 
     def _begin_update_restart(self, zip_path, info: dict):
+        if getattr(self, "_updating_install", False):
+            return
         res = apply_update_and_restart(zip_path)
         if not res.get("success"):
+            self._set_update_button_idle()
             QMessageBox.warning(self, "Không thể cập nhật", str(res.get("error") or "Không thể chạy tiến trình cập nhật."))
             return
         self._updating_install = True
-        QMessageBox.information(
-            self,
-            "Đang cập nhật AutoTT",
-            f"Đã chuẩn bị bản {info.get('latest_version', 'mới')}.\n"
-            "AutoTT sẽ đóng và tự khởi động lại để hoàn tất cập nhật.",
-        )
-        QTimer.singleShot(250, self._perform_update_exit)
+        self.btn_update.setEnabled(False)
+        self.btn_update.setText("🔄 Đang khởi động lại để cập nhật...")
+        self._set_update_button_style("busy")
+        # Không hiện hộp thoại chờ bấm OK: tự đóng để tiến trình nền thay file rồi mở lại.
+        QTimer.singleShot(300, self._perform_update_exit)
 
     def _perform_update_exit(self):
         try:

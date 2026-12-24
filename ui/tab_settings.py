@@ -267,7 +267,7 @@ class TabSettings(QWidget):
         v_tele.addWidget(self.lbl_clis_found)
 
         upd_row = QHBoxLayout()
-        self.chk_auto_update = QCheckBox("Tự động kiểm tra bản mới khi mở AutoTT")
+        self.chk_auto_update = QCheckBox("Tự động kiểm tra và cập nhật khi mở AutoTT")
         self.chk_auto_update.setChecked(True)
         upd_row.addWidget(self.chk_auto_update, 1)
         self.btn_check_update = QPushButton("🔄 Kiểm tra cập nhật")

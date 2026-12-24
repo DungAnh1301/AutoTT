@@ -1,4 +1,4 @@
-AutoTT v1.3.2 - BAN PORTABLE (Windows 10/11 64-bit)
+AutoTT v1.3.3 - BAN PORTABLE (Windows 10/11 64-bit)
 ====================================================
 
 CACH CHAY
@@ -6,6 +6,12 @@ CACH CHAY
 1. Giai nen toan bo thu muc AutoTT ra mot noi bat ky (vd: D:\AutoTT).
 2. Mo thu muc AutoTT, chay AutoTT.exe (hoac Run-AutoTT.bat).
 3. Lan dau chay, tool se tu tao database va cau hinh tai thu muc data\.
+
+TU DONG CAP NHAT
+----------------
+- Moi lan mo/khoi dong lai, AutoTT tu kiem tra GitHub Release moi.
+- Co ban moi se tu tai, cai va khoi dong lai; giu nguyen data\, config\, downloads\, outputs\, temp\.
+- Neu dang Render/Upload, tool se cho xong job roi moi cap nhat.
 
 DA KEM SAN TRONG BO CAI
 -----------------------
