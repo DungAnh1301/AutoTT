@@ -37,8 +37,7 @@ if not exist ".venv\Scripts\python.exe" (
 
 echo.
 echo [3/5] Cai dat thu vien Python tu requirements.txt...
-".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --upgrade pip
-".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt
+".venv\Scripts\python.exe" -m pip install --no-input --no-cache-dir --disable-pip-version-check --retries 5 --timeout 60 -r requirements.txt
 if errorlevel 1 (
     echo [LOI] Cai dat thu vien that bai! Kiem tra ket noi mang roi thu lai.
     pause

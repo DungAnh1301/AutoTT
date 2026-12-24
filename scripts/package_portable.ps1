@@ -88,15 +88,9 @@ try {
     Write-Host "[4/5] Staging FFmpeg..."
     $ffDst = Join-Path $stage "bin\ffmpeg.exe"
     if (-not $SkipFfmpeg -and -not (Test-Path $ffDst)) {
-        $ffSrc = @(
-            (Join-Path $root "bin\ffmpeg.exe"),
-            "C:\ffmpeg\bin\ffmpeg.exe"
-        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-        $fpSrc = @(
-            (Join-Path $root "bin\ffprobe.exe"),
-            "C:\ffmpeg\bin\ffprobe.exe"
-        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-        if ($ffSrc -and $fpSrc) {
+        $ffSrc = Join-Path $root "bin\ffmpeg.exe"
+        $fpSrc = Join-Path $root "bin\ffprobe.exe"
+        if ((Test-Path $ffSrc) -and (Test-Path $fpSrc)) {
             Copy-Item -Force $ffSrc $ffDst
             Copy-Item -Force $fpSrc (Join-Path $stage "bin\ffprobe.exe")
         } else {
