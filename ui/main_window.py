@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 
 from config.settings import APP_NAME, APP_VERSION, BASE_DIR
 from core.gpm_service import gpm_service
-from core.gpu_checker import is_nvenc_available
+from core.gpu_checker import detect_hardware_encoder
 from core.vpn_manager import is_expressvpn_installed, load_country_map
 from core.yt_downloader import ensure_deno_binary, get_active_youtube_cookie_file
 from ui.dialog_manage_countries import ManageCountriesDialog
@@ -434,8 +434,10 @@ class MainWindow(QMainWindow):
         else:
             self._set_pill(self.lbl_yt_status, "🔴 No Deno", "#f87171")
 
-        if is_nvenc_available():
-            self._set_pill(self.lbl_gpu_status, "🟢 NVENC", "#10b981")
+        enc_type, _enc_label = detect_hardware_encoder()
+        if enc_type != "cpu":
+            badge_txt = {"nvenc": "NVENC", "amf": "AMF", "qsv": "QSV"}.get(enc_type, enc_type.upper())
+            self._set_pill(self.lbl_gpu_status, f"🟢 {badge_txt}", "#10b981")
         else:
             self._set_pill(self.lbl_gpu_status, "🔵 CPU", "#38bdf8")
 

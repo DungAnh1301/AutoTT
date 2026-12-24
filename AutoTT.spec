@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import os
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 
 block_cipher = None
 project_dir = os.path.abspath(".")
@@ -14,6 +14,12 @@ added_datas = [
 if os.path.isfile(os.path.join(project_dir, "countries.txt")):
     added_datas.append((os.path.join(project_dir, "countries.txt"), "."))
 
+# yt-dlp-ejs (JS challenge solver scripts) is required by new yt-dlp for YouTube formats/PO tokens
+try:
+    added_datas += collect_data_files("yt_dlp_ejs", includes=["**/*.js"])
+except Exception:
+    pass
+
 hidden_imports = (
     [
         "PySide6",
@@ -24,6 +30,7 @@ hidden_imports = (
         "curl_cffi",
         "psutil",
         "yt_dlp",
+        "yt_dlp_ejs",
         "PIL",
         "PIL.Image",
         "PIL.ImageDraw",

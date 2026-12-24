@@ -187,14 +187,45 @@ def download_youtube_video(
     if cookie_file:
         ydl_opts["cookiefile"] = cookie_file
 
+    # Kế hoạch thử nghiệm: giữ cookie + format linh hoạt trước khi bỏ cookie.
+    # Trước đây lỗi "Requested format is not available" lại bỏ cookie ngay -> bị 403.
+    fallback_fmt = "bestvideo*[height<=1080]+bestaudio/best[height<=1080]/best"
+    fallback_low_fmt = "bestvideo*[height<=720]+bestaudio/best[height<=720]/best"
+    attempts: List[Dict[str, Any]] = [
+        {"label": "format ưu tiên + cookie", "cookie": cookie_file, "format": fmt_str},
+    ]
+    if cookie_file:
+        attempts += [
+            {"label": "format linh hoạt + cookie", "cookie": cookie_file, "format": fallback_fmt},
+            {"label": "format 720p không cookie", "cookie": None, "format": fallback_low_fmt},
+        ]
+    else:
+        attempts += [
+            {"label": "format linh hoạt", "cookie": None, "format": fallback_fmt},
+            {"label": "format 720p linh hoạt", "cookie": None, "format": fallback_low_fmt},
+        ]
+
+    def _cleanup_partial():
+        for tmp_f in dl_dir.glob(f"yt_{vid}.*"):
+            if tmp_f != final_mp4:
+                try:
+                    tmp_f.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
     last_err = ""
-    for attempt in range(2):
+    total_attempts = len(attempts)
+    for attempt_idx, plan in enumerate(attempts):
         if is_cancelled and is_cancelled():
-            return {"success": False, "cancelled": True, "message": "Đã hủy tải."}
+            return {"success": False, "cancelled": True, "message": "Dừng tải."}
+        if attempt_idx > 0:
+            _cleanup_partial()
         try:
             opts_try = dict(ydl_opts)
-            if attempt == 1 and "cookiefile" in opts_try:
-                # Nếu cookie hết hạn gây lỗi 403 ở lần 1 -> thử không cookie ở lần 2
+            opts_try["format"] = plan["format"]
+            if plan.get("cookie"):
+                opts_try["cookiefile"] = plan["cookie"]
+            else:
                 opts_try.pop("cookiefile", None)
             with yt_dlp.YoutubeDL(opts_try) as ydl:
                 info = ydl.extract_info(target_url, download=True)
@@ -219,18 +250,18 @@ def download_youtube_video(
                     }
             last_err = "File tải về rỗng hoặc chưa hoàn chỉnh."
         except DownloadCancelledError as ce:
-            for tmp_f in dl_dir.glob(f"yt_{vid}.*"):
-                tmp_f.unlink(missing_ok=True)
+            _cleanup_partial()
             return {"success": False, "cancelled": True, "message": str(ce)}
         except Exception as exc:
             last_err = str(exc)
-            if attempt == 0:
-                if log_func:
-                    extra = " (thử bỏ cookie)" if "cookiefile" in ydl_opts else ""
-                    log_func(f"⚠️ {pfx}Tải {vid} lần 1 lỗi: {last_err[:110]} -> Delay 1.2s thử lại{extra}...")
+            is_last = attempt_idx >= total_attempts - 1
+            if log_func:
+                if not is_last:
+                    next_label = attempts[attempt_idx + 1]["label"]
+                    log_func(f"⚠️ {pfx}Tải {vid} lần {attempt_idx + 1}/{total_attempts} lỗi: {last_err[:110]} -> Delay 1.2s thử lại ({next_label})...")
+                else:
+                    log_func(f"❌ {pfx}Tải {vid} thất bại lần {attempt_idx + 1}/{total_attempts}: {last_err[:140]}")
+            if not is_last:
                 time.sleep(1.2)
-            else:
-                if log_func:
-                    log_func(f"❌ {pfx}Tải {vid} thất bại lần 2: {last_err[:140]}")
 
     return {"success": False, "message": f"Lỗi tải YouTube ({vid}): {last_err[:160]}"}

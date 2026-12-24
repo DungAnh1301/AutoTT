@@ -24,7 +24,7 @@ from core.ai_title_writer import resolve_prefetched_caption_pack, sanitize_capti
 from core.audio_capcut import get_capcut_audio_filter
 from core.gpu_checker import (
     get_gpu_hardware_name,
-    get_preferred_video_encoder,
+    get_preferred_video_encoder_with_reason,
     resolve_ffmpeg_binary,
     resolve_ffprobe_binary,
 )
@@ -595,12 +595,18 @@ def render_youtube_job(
         color_filter = COLOR_PRESETS.get(color_preset_name, "")
         force_cpu = bool(render_cfg.get("force_cpu", False))
 
-        enc_type, _ = get_preferred_video_encoder(ffmpeg_bin, force_cpu=force_cpu)
-        use_gpu = enc_type == "nvenc"
+        enc_type, _enc_args, enc_reason = get_preferred_video_encoder_with_reason(ffmpeg_bin, force_cpu=force_cpu)
+        use_gpu = enc_type != "cpu"
         if use_gpu:
-            _log(f"🚀 [{ma_note}] Render {total_parts} Part bằng GPU {get_gpu_hardware_name() or 'NVENC'}...")
+            enc_label = {
+                "nvenc": "GPU NVIDIA NVENC",
+                "amf": "GPU AMD AMF",
+                "qsv": "GPU Intel QSV",
+            }.get(enc_type, f"GPU {enc_type.upper()}")
+            _log(f"🚀 [{ma_note}] Render {total_parts} Part bằng {enc_label} ({get_gpu_hardware_name() or enc_type})...")
         else:
-            _log(f"🎬 [{ma_note}] Render {total_parts} Part bằng CPU libx264...")
+            reason_txt = f" ({enc_reason})" if enc_reason else ""
+            _log(f"🎬 [{ma_note}] Render {total_parts} Part bằng CPU libx264{reason_txt}...")
 
         is_crop_fill = "Cắt tràn" in bg_style or not bool(render_cfg.get("blur_bg", True))
         vx_pct = float(render_cfg.get("video_x_pct") or 0.0)
@@ -726,7 +732,7 @@ def render_youtube_job(
                 af_expr = ",".join(a_filters) if a_filters else "anull"
                 fc_parts.append(f"[0:a]{af_expr}[aout]")
 
-            def _build_ffmpeg_cmd(gpu_mode: bool) -> List[str]:
+            def _build_ffmpeg_cmd(encoder_type: str) -> List[str]:
                 cmd = [
                     ffmpeg_bin, "-hide_banner", "-y",
                     "-ss", f"{t0:.3f}",
@@ -746,12 +752,26 @@ def render_youtube_job(
                 else:
                     cmd += ["-an"]
 
-                if gpu_mode:
+                if encoder_type == "nvenc":
                     cmd += [
                         "-r", "30",
                         "-c:v", "h264_nvenc", "-preset", "p2", "-rc", "vbr", "-cq", "28",
                         "-b:v", "2500k", "-maxrate", "3200k", "-bufsize", "6400k",
                         "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-g", "60",
+                    ]
+                elif encoder_type == "amf":
+                    cmd += [
+                        "-r", "30",
+                        "-c:v", "h264_amf", "-quality", "speed", "-rc", "cbr",
+                        "-b:v", "2500k", "-maxrate", "3200k", "-bufsize", "6400k",
+                        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-g", "60",
+                    ]
+                elif encoder_type == "qsv":
+                    cmd += [
+                        "-r", "30",
+                        "-c:v", "h264_qsv", "-preset", "veryfast",
+                        "-b:v", "2500k", "-maxrate", "3200k", "-bufsize", "6400k",
+                        "-pix_fmt", "nv12", "-movflags", "+faststart", "-g", "60",
                     ]
                 else:
                     cmd += [
@@ -763,8 +783,8 @@ def render_youtube_job(
                 cmd += ["-loglevel", "error", "-progress", "pipe:1", "-nostats", "-t", f"{out_seg_dur:.3f}", str(tmp_ascii_path)]
                 return cmd
 
-            def _run_ffmpeg_with_progress(gpu_mode: bool) -> Tuple[int, str]:
-                cmd = _build_ffmpeg_cmd(gpu_mode)
+            def _run_ffmpeg_with_progress(encoder_type: str) -> Tuple[int, str]:
+                cmd = _build_ffmpeg_cmd(encoder_type)
                 err_log_path = job_folder / f".ffmpeg_err_p{idx}.log"
                 err_fh = open(err_log_path, "w", encoding="utf-8", errors="replace")
                 proc: Optional[subprocess.Popen] = None
@@ -840,14 +860,14 @@ def render_youtube_job(
                 return rc_val, err_tail
 
             try:
-                rc, ff_err = _run_ffmpeg_with_progress(use_gpu)
+                rc, ff_err = _run_ffmpeg_with_progress(enc_type)
                 if rc == -999:
                     render_was_cancelled = True
                     return {"success": False, "cancelled": True, "message": "Đã dừng Render."}
                 if (rc != 0 or not tmp_ascii_path.is_file() or tmp_ascii_path.stat().st_size < 15_000) and use_gpu:
                     reason = f" ({ff_err})" if ff_err else f" (exit {rc})"
-                    _log(f"⚠️ [{ma_note}] GPU NVENC lỗi ở Part {idx}{reason} -> Chuyển sang CPU libx264 cứu hộ...")
-                    rc, ff_err = _run_ffmpeg_with_progress(False)
+                    _log(f"⚠️ [{ma_note}] GPU {enc_type.upper()} lỗi ở Part {idx}{reason} -> Chuyển sang CPU libx264 cứu hộ...")
+                    rc, ff_err = _run_ffmpeg_with_progress("cpu")
                     if rc == -999:
                         render_was_cancelled = True
                         return {"success": False, "cancelled": True, "message": "Đã dừng Render."}

@@ -6,7 +6,7 @@ requests>=2.31.0
 curl_cffi>=0.7.0
 
 # YouTube & Media Processing
-yt-dlp>=2024.0.0
+yt-dlp[default]>=2026.12.12
 Pillow>=10.0.0
 
 # Browser Automation & Process Management (GPM, VPN & TikTok Studio)

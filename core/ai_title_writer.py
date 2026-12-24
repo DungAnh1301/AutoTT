@@ -628,6 +628,36 @@ def _extract_clean_single_line(raw_stdout: str) -> str:
     return sanitize_caption_line(valid_lines[-1])
 
 
+def _effective_cli_timeout(engine_key: str, timeout_sec: int) -> int:
+    """CLI Node/Electron (Codex, Antigravity, Gemini) cần thời gian khởi động lâu hơn 22s của cấu hình cũ."""
+    base = max(5, int(timeout_sec or 22))
+    if engine_key == "cli_agy":
+        return max(base, 50)
+    if engine_key == "cli_sol":
+        return max(base, 35)
+    if engine_key == "cli_gemini":
+        return max(base, 35)
+    return base
+
+
+def _invoke_agy_cli(exe: str, prompt: str, timeout_sec: int) -> Tuple[bool, str, str]:
+    """
+    Gọi Antigravity CLI theo cách tương thích nhất:
+    - Không hardcode model 'gemini-3.8-flash-low' (agy 1.6.x đã đổi tên model).
+    - Không truyền --effort (một số model flash không hỗ trợ -> invalid model selection).
+    """
+    eff_timeout = _effective_cli_timeout("cli_agy", timeout_sec)
+    return _run_cli_process_safe([exe, "--print", prompt], stdin_text=None, timeout_sec=eff_timeout)
+
+
+def _is_fatal_cli_error(err: str) -> bool:
+    low = (err or "").lower()
+    return any(tok in low for tok in (
+        "quota", "resource_exhausted", "invalid model selection", "not recognized as a known model",
+        "unauthorized", "invalid_api_key", "401", "403", "429",
+    ))
+
+
 def invoke_single_cli_engine(engine_key: str, prompt: str, timeout_sec: int = 22) -> Tuple[bool, str, str]:
     if engine_key == "web_api_sheet":
         return invoke_web_api_pool(prompt, timeout_sec=timeout_sec)
@@ -637,18 +667,14 @@ def invoke_single_cli_engine(engine_key: str, prompt: str, timeout_sec: int = 22
         return False, "", f"Không tìm thấy {engine_key} trên máy."
 
     if engine_key == "cli_agy":
-        ok, out, err = _run_cli_process_safe(
-            [exe, "--print", prompt, "--model", "gemini-3.8-flash-low", "--effort", "low"],
-            stdin_text=None,
-            timeout_sec=timeout_sec,
-        )
+        ok, out, err = _invoke_agy_cli(exe, prompt, timeout_sec)
     elif engine_key == "cli_sol":
         out_file = Path(tempfile.gettempdir()) / f"autott_sol_{os.getpid()}_{threading.get_ident()}.txt"
         out_file.unlink(missing_ok=True)
         ok, out, err = _run_cli_process_safe(
             [exe, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-o", str(out_file), "-"],
             stdin_text=prompt,
-            timeout_sec=timeout_sec,
+            timeout_sec=_effective_cli_timeout("cli_sol", timeout_sec),
         )
         if out_file.is_file():
             try:
@@ -669,7 +695,7 @@ def invoke_single_cli_engine(engine_key: str, prompt: str, timeout_sec: int = 22
         ok, out, err = _run_cli_process_safe(
             [exe],
             stdin_text=prompt,
-            timeout_sec=timeout_sec,
+            timeout_sec=_effective_cli_timeout("cli_gemini", timeout_sec),
         )
     else:
         return False, "", f"Engine không xác định: {engine_key}"
@@ -721,7 +747,7 @@ def invoke_ai_text(
                 ok2, out2, err2 = _run_cli_process_safe(
                     [exe, "exec", "--skip-git-repo-check", "--ephemeral", "-s", "read-only", "-o", str(out_file), "-"],
                     stdin_text=prompt,
-                    timeout_sec=t_sec,
+                    timeout_sec=_effective_cli_timeout("cli_sol", t_sec),
                 )
                 if out_file.is_file():
                     try:
@@ -736,11 +762,7 @@ def invoke_ai_text(
             exe = clis.get("cli_agy")
             if not exe:
                 continue
-            ok, out, err = _run_cli_process_safe(
-                [exe, "--print", prompt, "--model", "gemini-3.8-flash-low", "--effort", "low"],
-                stdin_text=None,
-                timeout_sec=t_sec,
-            )
+            ok, out, err = _invoke_agy_cli(exe, prompt, t_sec)
             if ok and out.strip():
                 return True, out.strip(), "OK (cli_agy)"
             last_err = err or last_err
@@ -751,7 +773,7 @@ def invoke_ai_text(
             ok, out, err = _run_cli_process_safe(
                 [exe],
                 stdin_text=prompt,
-                timeout_sec=t_sec,
+                timeout_sec=_effective_cli_timeout("cli_gemini", t_sec),
             )
             if ok and out.strip():
                 return True, out.strip(), "OK (cli_gemini)"
@@ -835,7 +857,7 @@ def generate_caption_pack(
         candidates = [
             k for k in order
             if clis.get(k) and _CONSECUTIVE_FAILS.get(k, 0) < 3
-        ][:2]
+        ][:3]
     else:
         candidates = [mode] if (clis.get(mode) and _CONSECUTIVE_FAILS.get(mode, 0) < 3) else []
 
@@ -864,11 +886,14 @@ def generate_caption_pack(
                 with _CACHE_LOCK:
                     _CONSECUTIVE_FAILS[eng] = _CONSECUTIVE_FAILS.get(eng, 0) + 1
                     fail_n = _CONSECUTIVE_FAILS[eng]
+                    if _is_fatal_cli_error(err_msg):
+                        # Lỗi quota / model sai / key die => không thử lại tốn thời gian trong phiên này
+                        _CONSECUTIVE_FAILS[eng] = max(fail_n, 3)
+                        fail_n = _CONSECUTIVE_FAILS[eng]
                 if log_func:
-                    log_func(f"⚠️ [CLI AI] {eng} lỗi ({fail_n}/3): {err_msg[:120]}")
+                    log_func(f"⚠️ [CLI AI] {eng} lỗi ({min(fail_n, 3)}/3): {err_msg[:120]}")
                     if fail_n >= 3:
-                        log_func(f"🚫 [CLI AI] Đã tạm ngắt {eng} trong lượt này vì lỗi liên tiếp 3 lần.")
-
+                        log_func(f"⚠️ [CLI AI] Tạm ngắt {eng} trong phiên này do lỗi quota/model/key (không thử lại).")
     return fallback
 
 
