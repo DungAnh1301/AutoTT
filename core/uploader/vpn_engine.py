@@ -2366,17 +2366,13 @@ def ensure_gpm_vpn_only_on_startup():
 
 def restore_expressvpn_split_on_exit():
     """
-    Chạy lúc tắt Tool: ngắt VPN và TẮT LUÔN ExpressVPN Split Tunnel (VPN-Only GPM),
-    trả toàn bộ mạng máy tính về trạng thái bình thường. Lần mở Tool sau sẽ tự bật lại khi cần.
+    Chạy lúc tắt Tool: chỉ ngắt kết nối VPN, KHÔNG tắt và KHÔNG xóa cấu hình
+    ExpressVPN Split Tunnel (giữ nguyên danh sách app GPM/helper để lần mở sau dùng ngay).
     """
     if os.name != "nt":
         return
     try:
         disconnect_vpn("ExpressVPN")
-    except Exception:
-        pass
-    try:
-        set_expressvpn_split_mode(False)
     except Exception:
         pass
 

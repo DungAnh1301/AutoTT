@@ -1617,20 +1617,20 @@ class TestAutoTTPostAudit(unittest.TestCase):
         st_mock.assert_not_called()
         disc_mock.assert_not_called()
 
-    def test_44_exit_cleanup_disables_vpn_split_and_cancel_stops_worker(self):
+    def test_44_exit_cleanup_disconnects_vpn_keeps_split_config_and_cancel_stops_worker(self):
         from unittest.mock import patch
         from PySide6.QtWidgets import QApplication
         from core.uploader import vpn_engine
         from ui.tab_accounts import SyncMetricsWorker
 
-        # Tắt tool: ngắt VPN VÀ tắt luôn Split Tunnel (không giữ bật như bản cũ)
+        # Tắt tool: chỉ ngắt VPN, KHÔNG tắt/xóa cấu hình Split Tunnel
         with (
             patch.object(vpn_engine, "disconnect_vpn") as disc_mock,
             patch.object(vpn_engine, "set_expressvpn_split_mode") as split_mock,
         ):
             vpn_engine.restore_expressvpn_split_on_exit()
         disc_mock.assert_called_once_with("ExpressVPN")
-        split_mock.assert_called_once_with(False)
+        split_mock.assert_not_called()
 
         # Bấm Dừng / đóng tool: worker dừng hợp tác, không chạy tiếp nick sau
         _app = QApplication.instance() or QApplication([])

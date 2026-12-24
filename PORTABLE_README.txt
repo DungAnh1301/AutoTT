@@ -1,4 +1,4 @@
-AutoTT v1.4.1 - BAN PORTABLE (Windows 10/11 64-bit)
+AutoTT v1.4.2 - BAN PORTABLE (Windows 10/11 64-bit)
 ====================================================
 
 CACH CHAY
@@ -39,9 +39,9 @@ CHUYEN DU LIEU TU BAN CU (v1.3.0 / v1.3.1)
 
 TAT TOOL & VPN
 --------------
-- Dong AutoTT (kể cả khi đang quét View) sẽ dừng quét an toàn, ngắt ExpressVPN
-  và tắt luôn ExpressVPN Split Tunnel (trả mạng máy về bình thường).
-- Lần mở tool sau sẽ tự bật lại Split Tunnel khi cần cho GPM/HTTP helper.
+- Dong AutoTT (kể cả khi đang quét View) sẽ dừng quét an toàn và ngắt ExpressVPN.
+- Cấu hình ExpressVPN Split Tunnel (danh sách app GPM/HTTP helper) được GIỮ NGUYÊN,
+  không bị tắt hay xóa khi đóng tool.
 
 LUU Y
 -----
