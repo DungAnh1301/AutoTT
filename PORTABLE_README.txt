@@ -1,4 +1,4 @@
-AutoTT v1.4.0 - BAN PORTABLE (Windows 10/11 64-bit)
+AutoTT v1.4.1 - BAN PORTABLE (Windows 10/11 64-bit)
 ====================================================
 
 CACH CHAY
@@ -36,6 +36,12 @@ CHUYEN DU LIEU TU BAN CU (v1.3.0 / v1.3.1)
 - Tool se tu tim thu muc AutoTT cu; neu chua tim thay se hien hop thoai chon thu muc co data\autott.db.
 - Tu dong copy database (SQLite Online Backup, an toan ca khi dang co WAL/dang chay), file JSON cau hinh, cookie YouTube, bin\agy.exe, avatars/backups.
 - Du lieu dang co trong thu muc moi (neu co) se duoc backup vao data\backups\pre_migrate_<thoi gian>\ truoc khi ghi de.
+
+TAT TOOL & VPN
+--------------
+- Dong AutoTT (kể cả khi đang quét View) sẽ dừng quét an toàn, ngắt ExpressVPN
+  và tắt luôn ExpressVPN Split Tunnel (trả mạng máy về bình thường).
+- Lần mở tool sau sẽ tự bật lại Split Tunnel khi cần cho GPM/HTTP helper.
 
 LUU Y
 -----

@@ -10,6 +10,7 @@ import os
 import random
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -41,15 +42,24 @@ def _curl_config_quote(value: Any) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _is_cancelled(cancel_check) -> bool:
+    try:
+        return bool(callable(cancel_check) and cancel_check())
+    except Exception:
+        return False
+
+
 def _run_curl_insight_request(
     url: str,
     headers: Dict[str, str],
     timeout: float = 30.0,
     curl_exe: str = "",
+    cancel_check=None,
 ) -> Tuple[int, str, str]:
     """
     GET JSON bằng curl.exe trực tiếp (OS socket, không dùng proxy env).
     URL + headers (kể cả Cookie) truyền qua stdin -K - để không lộ trong command line.
+    Có thể hủy giữa chừng qua cancel_check (dùng khi đóng tool / dừng quét).
     Trả về (http_status, body_text, error_text).
     """
     exe = str(curl_exe or "").strip()
@@ -79,32 +89,74 @@ def _run_curl_insight_request(
     attempts = 3
     last_err = ""
     for attempt in range(attempts):
+        if _is_cancelled(cancel_check):
+            return 0, "", "Đã hủy quét"
+        proc = None
+        result_box: Dict[str, Any] = {}
         try:
-            res = subprocess.run(
+            proc = subprocess.Popen(
                 args,
-                input=config_text,
-                capture_output=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=float(timeout) + 8.0,
                 creationflags=flags,
                 env=env,
             )
-        except subprocess.TimeoutExpired:
-            last_err = f"curl quá thời gian chờ ({float(timeout):.0f}s)"
-            if attempt < attempts - 1:
-                time.sleep(1.2 * (attempt + 1))
-                continue
-            return 0, "", last_err
+
+            def _communicate(p=proc, box=result_box):
+                try:
+                    out, err = p.communicate(input=config_text)
+                    box["stdout"] = out or ""
+                    box["stderr"] = err or ""
+                except Exception as exc:  # pragma: no cover - defensive
+                    box["exc"] = exc
+
+            reader = threading.Thread(target=_communicate, daemon=True)
+            reader.start()
+            deadline = time.monotonic() + float(timeout) + 8.0
+            timed_out = False
+            cancelled = False
+            while reader.is_alive():
+                if _is_cancelled(cancel_check):
+                    cancelled = True
+                    break
+                if time.monotonic() > deadline:
+                    timed_out = True
+                    break
+                reader.join(timeout=0.1)
+            if cancelled or timed_out:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                reader.join(timeout=2.0)
+                if cancelled:
+                    return 0, "", "Đã hủy quét"
+                last_err = f"curl quá thời gian chờ ({float(timeout):.0f}s)"
+                if attempt < attempts - 1:
+                    time.sleep(1.2 * (attempt + 1))
+                    continue
+                return 0, "", last_err
+            if "exc" in result_box:
+                return 0, "", f"Lỗi chạy curl: {result_box['exc']}"
+            stdout = result_box.get("stdout", "")
+            stderr = str(result_box.get("stderr", "") or "").strip()
+            returncode = proc.returncode if proc.returncode is not None else 0
         except Exception as exc:
             return 0, "", f"Lỗi chạy curl: {exc}"
-        stdout = res.stdout or ""
-        stderr = (res.stderr or "").strip()
-        if res.returncode != 0:
-            last_err = f"curl exit {res.returncode}: {stderr[:240]}"
+        finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if returncode != 0:
+            last_err = f"curl exit {returncode}: {stderr[:240]}"
             # Mới thêm curl vào Split Tunnel / VPN vừa Connected: DNS/route có thể chưa sẵn -> thử lại
-            if res.returncode in (6, 7, 28, 35, 52, 56) and attempt < attempts - 1:
+            if returncode in (6, 7, 28, 35, 52, 56) and attempt < attempts - 1:
                 time.sleep(1.2 * (attempt + 1))
                 continue
             return 0, "", last_err
@@ -513,8 +565,9 @@ class TikTokMetricsCollector:
             logger.error(f"Lỗi extract cookies: {e}")
             return "", False
 
-    # [SSMATOOL GỐC] Endpoint data/insight cần đủ 7 loại history, days=58, end_days=1
-    _INSIGHT_HISTORY_TYPES_58D = (
+    # Endpoint data/insight cần đủ 7 loại history. Số ngày/end_days lấy đúng theo
+    # công thức của TikTok Studio frontend (xem get_insight_window_params).
+    _INSIGHT_HISTORY_TYPES = (
         "vv_history",
         "pv_history",
         "like_history",
@@ -523,7 +576,30 @@ class TikTokMetricsCollector:
         "follower_num_history",
         "reached_audience_history",
     )
+    # Giữ tên cũ để tương thích ngược với các module/test đang tham chiếu.
+    _INSIGHT_HISTORY_TYPES_58D = _INSIGHT_HISTORY_TYPES
+    _INSIGHT_TARGET_DAYS = 30
     _INSIGHT_REFERER = 'https://www.tiktok.com/tiktokstudio/analytics/?dateRange={"type":"fixed","pastDay":28}'
+
+    @staticmethod
+    def get_insight_window_params(target_days=30, now_utc=None, now_local=None):
+        """
+        Tái tạo đúng công thức cửa sổ ngày của TikTok Studio (AnalyticsInsightV2):
+            n = (ngày UTC > ngày local) ? 1 : 0
+            end_days = 1 + n
+            days = 2*(target + n) - end_days + 1 + 2 = 2*target + n + 2
+        Ví dụ target=30:
+            - Máy UTC+7 (VN, ngày local >= ngày UTC): days=62, end_days=1
+            - Máy timezone âm (US, ngày UTC đi trước local): days=63, end_days=2
+        """
+        if now_utc is None:
+            now_utc = datetime.now(timezone.utc)
+        if now_local is None:
+            now_local = datetime.now().astimezone()
+        n = 1 if now_utc.date() > now_local.date() else 0
+        days = 2 * int(target_days) + n + 2
+        end_days = 1 + n
+        return days, end_days
 
     @staticmethod
     def _parse_insight_day(raw_date):
@@ -538,14 +614,14 @@ class TikTokMetricsCollector:
             return None
 
     @classmethod
-    def parse_video_views_30d(cls, payload, today):
+    def parse_video_views_30d(cls, payload, today, target_days=30):
         history = payload.get("vv_history")
         if history is None:
             history = payload.get("video_views")
-        # Chấp nhận cả payload 30 ngày cũ và payload 58 ngày kiểu SSMATool gốc.
-        if not isinstance(history, list) or len(history) not in (30, 58):
+        target_days = int(target_days or cls._INSIGHT_TARGET_DAYS)
+        if not isinstance(history, list) or len(history) < target_days:
             return None
-        expected_days = {today - timedelta(days=offset) for offset in range(1, 31)}
+        expected_days = {today - timedelta(days=offset) for offset in range(1, target_days + 1)}
         parsed = []
         has_date_field = False
         for entry in history:
@@ -556,7 +632,7 @@ class TikTokMetricsCollector:
                 has_date_field = True
             raw_value = entry.get("value", entry.get("count"))
             if raw_value is None:
-                # API thật trả {"status": 2} cho ngày chưa có số liệu (thường là hôm nay) -> tính 0
+                # API thật trả {"status": 2} cho ngày chưa có số liệu -> không có value
                 if "status" not in entry:
                     return None
                 value = None
@@ -566,31 +642,46 @@ class TikTokMetricsCollector:
                 value = int(raw_value)
             parsed.append((cls._parse_insight_day(raw_date), value))
 
-        # Payload thật của /aweme/v2/data/insight/ không kèm cột ngày:
-        # days=58&end_days=1 -> 58 phần tử, phần tử cuối (hôm nay) thường {"status":2} không có value.
-        # Cửa sổ 30 ngày gần nhất = history[28:58] (30 phần tử, ngày chưa có số liệu tính 0)
-        # thay vì [29:57] của SSMATool gốc (chỉ 28 ngày). Payload 30 ngày cũ (days=30) cũng được chấp nhận.
-        if not has_date_field:
-            window = parsed[28:58] if len(history) == 58 else parsed
-            return sum(value for _, value in window if value is not None)
+        if has_date_field:
+            if any(day is None for day, _ in parsed):
+                return None
+            days = [day for day, _ in parsed]
+            if len(set(days)) != len(days):
+                return None
+            if not expected_days.issubset(set(days)):
+                return None
+            return sum(value for day, value in parsed if day in expected_days and value is not None)
 
-        if any(day is None for day, _ in parsed):
+        # Payload thật của /aweme/v2/data/insight/ không kèm cột ngày.
+        # Studio frontend: đếm số dòng non-OK ở CUỐI mảng, bỏ tối đa 2 dòng,
+        # rồi cộng 30 dòng OK gần nhất (value thiếu tính 0).
+        trailing_non_ok = 0
+        for entry in reversed(history):
+            if entry.get("status", 0) in (0, "0"):
+                break
+            trailing_non_ok += 1
+        trim = min(trailing_non_ok, 2)
+        ready = parsed[:-trim] if trim else parsed
+        if len(ready) < target_days:
             return None
-        days = [day for day, _ in parsed]
-        if len(set(days)) != len(days):
-            return None
-        if not expected_days.issubset(set(days)):
-            return None
-        return sum(value for day, value in parsed if day in expected_days and value is not None)
+        window = ready[-target_days:]
+        return sum(value for _, value in window if value is not None)
 
     _INSIGHT_SCRIPT = """
         (async () => {
             try {
+                const targetDays = 30;
                 const historyTypes = [
                     "vv_history", "pv_history", "like_history", "comment_history",
                     "share_history", "follower_num_history", "reached_audience_history"
                 ];
-                const typeRequests = historyTypes.map(t => ({ insigh_type: t, days: 58, end_days: 1 }));
+                const now = new Date();
+                const utcDate = now.toISOString().slice(0, 10);
+                const localDate = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+                const shift = utcDate > localDate ? 1 : 0;
+                const days = 2 * targetDays + shift + 2;
+                const endDays = 1 + shift;
+                const typeRequests = historyTypes.map(t => ({ insigh_type: t, days, end_days: endDays }));
                 typeRequests.push({ insigh_type: "follower_num" });
                 const req = encodeURIComponent(JSON.stringify(typeRequests));
                 const url = "https://www.tiktok.com/aweme/v2/data/insight/?aid=1988&app_language=en&type_requests=" + req;
@@ -601,9 +692,7 @@ class TikTokMetricsCollector:
                 });
                 if (!resp.ok) { done({ ok: false, status: resp.status }); return; }
                 const data = await resp.json();
-                const today = new Date();
-                const localDate = new Date(today.getTime() - today.getTimezoneOffset() * 60000);
-                done({ ok: true, data, today: localDate.toISOString().slice(0, 10) });
+                done({ ok: true, data, today: localDate });
             } catch (err) {
                 done({ ok: false, error: String(err) });
             }
@@ -656,11 +745,13 @@ class TikTokMetricsCollector:
         return False
 
     @classmethod
-    def build_insight_url(cls) -> str:
-        """URL data/insight giống SSMATool gốc: đủ 7 history days=58&end_days=1 + follower_num."""
+    def build_insight_url(cls, target_days=None) -> str:
+        """URL data/insight đủ 7 history + follower_num, với days/end_days theo đúng công thức Studio."""
+        target = cls._INSIGHT_TARGET_DAYS if target_days is None else int(target_days)
+        days, end_days = cls.get_insight_window_params(target)
         requests_payload = [
-            {"insigh_type": history_type, "days": 58, "end_days": 1}
-            for history_type in cls._INSIGHT_HISTORY_TYPES_58D
+            {"insigh_type": history_type, "days": days, "end_days": end_days}
+            for history_type in cls._INSIGHT_HISTORY_TYPES
         ]
         requests_payload.append({"insigh_type": "follower_num"})
         encoded = urllib.parse.quote(
@@ -687,7 +778,7 @@ class TikTokMetricsCollector:
             "cookie": _normalize_cookie_header(cookie_header),
         }
 
-    def fetch_insight_direct_http(self, cookie_header: str, timeout: float = 30.0) -> Dict[str, Any]:
+    def fetch_insight_direct_http(self, cookie_header: str, timeout: float = 30.0, cancel_check=None) -> Dict[str, Any]:
         """
         Quét View 30D + Followers ẩn bằng HTTP trực tiếp (curl.exe qua VPN của nick),
         dùng cookie Chrome đã lưu trong DB — KHÔNG mở Chrome/GPM.
@@ -707,9 +798,10 @@ class TikTokMetricsCollector:
             self.build_insight_headers(cookie_header),
             timeout=timeout,
             curl_exe=curl_exe,
+            cancel_check=cancel_check,
         )
         if err:
-            return {"ok": False, "http_status": http_status, "error": err}
+            return {"ok": False, "http_status": http_status, "cancelled": _is_cancelled(cancel_check), "error": err}
         try:
             payload = json.loads(body) if body else None
         except Exception as exc:
@@ -747,7 +839,7 @@ class TikTokMetricsCollector:
                 "http_status": http_status,
                 "status_code": status_code,
                 "needs_gpm": True,
-                "error": "API insight không trả đủ 58 ngày hợp lệ",
+                "error": "API insight không trả đủ 30 ngày hợp lệ",
             }
         needs_gpm = bool(
             http_status in (401, 403)
@@ -1064,6 +1156,7 @@ class TikTokMetricsCollector:
         acc_info: Dict[str, Any],
         existing_url: str,
         existing_cookie: str,
+        cancel_check=None,
     ) -> Dict[str, Any]:
         """
         Quét ẩn Followers + View 30D bằng HTTP trực tiếp (curl.exe qua VPN của nick) từ cookie DB.
@@ -1071,6 +1164,16 @@ class TikTokMetricsCollector:
         """
         from core.vpn_manager import detect_account_country
 
+        def _aborted():
+            return {
+                "success": False,
+                "account_id": account_id,
+                "cancelled": True,
+                "message": "Đã hủy quét",
+            }
+
+        if _is_cancelled(cancel_check):
+            return _aborted()
         country_code = detect_account_country(acc_info)
         note_label = (acc_info.get("gpm_note") or acc_info.get("phone_note") or "").strip()
         if not self._cookie_has_session(existing_cookie):
@@ -1079,6 +1182,8 @@ class TikTokMetricsCollector:
         if country_code != "VN":
             from core.uploader import vpn_engine as vpn_engine_mod
 
+            if _is_cancelled(cancel_check):
+                return _aborted()
             if not vpn_engine_mod.ensure_direct_http_split_helper_ready():
                 return {
                     "needs_gpm": True,
@@ -1086,7 +1191,9 @@ class TikTokMetricsCollector:
                 }
             from core.vpn_manager import ensure_vpn_for_country, get_current_vpn_status
 
-            vpn_guard = ensure_vpn_for_country(country_code, ma_note=note_label)
+            vpn_guard = ensure_vpn_for_country(country_code, ma_note=note_label, cancel_check=cancel_check)
+            if _is_cancelled(cancel_check):
+                return _aborted()
             if not vpn_guard.get("success"):
                 logger.warning(
                     f"[VPN GUARD] Blocked hidden scan for account {account_id} ({country_code}): "
@@ -1106,7 +1213,9 @@ class TikTokMetricsCollector:
                     "message": f"⛔ CHẶN QUÉT ẨN! VPN chưa Connected cho [{note_label or account_id}] ({country_code}).",
                 }
 
-        direct = self.fetch_insight_direct_http(existing_cookie)
+        direct = self.fetch_insight_direct_http(existing_cookie, cancel_check=cancel_check)
+        if _is_cancelled(cancel_check):
+            return _aborted()
         if not direct.get("ok"):
             # Cookie hết hạn / curl bị chặn / API lỗi -> fallback GPM Chrome (đã qua VPN guard ở trên)
             return {"needs_gpm": True, "reason": direct.get("error") or "cookie hết hạn"}
@@ -1120,6 +1229,8 @@ class TikTokMetricsCollector:
             embed_res = self._sync_account_fast_embed(account_id, acc_info, existing_url, existing_cookie)
         except Exception as embed_exc:
             logger.info(f"[HIDDEN SCAN] Embed metadata lỗi cho nick #{account_id}: {embed_exc}")
+        if _is_cancelled(cancel_check):
+            return _aborted()
 
         cur = db_manager.get_tiktok_account(account_id) or {}
         if insight_followers is not None:
@@ -1161,7 +1272,8 @@ class TikTokMetricsCollector:
         account_id: int,
         gpm_id: str,
         close_browser_after: bool = False,
-        force_gpm: bool = False
+        force_gpm: bool = False,
+        cancel_check=None,
     ) -> Dict[str, Any]:
         """
         Complete end-to-end sync workflow for a single TikTok account:
@@ -1170,7 +1282,18 @@ class TikTokMetricsCollector:
           Cookie hết hạn/không có phiên -> tự fallback mở GPM Chrome để làm mới cookie.
         - Legacy Fast Path (không có cookie): HTTP Embed cập nhật Followers, giữ nguyên View 30D.
         - Browser Path (force_gpm=True hoặc fallback): mở GPM profile (VPN guard), lấy cookie + chỉ số.
+        - cancel_check: callable trả True khi người dùng bấm Dừng / đóng tool -> dừng sớm an toàn.
         """
+        def _aborted():
+            return {
+                "success": False,
+                "account_id": account_id,
+                "cancelled": True,
+                "message": "Đã hủy quét",
+            }
+
+        if _is_cancelled(cancel_check):
+            return _aborted()
         acc_info = db_manager.get_tiktok_account(account_id) or {}
         existing_url = (acc_info.get("tiktok_url") or "").strip()
         existing_cookie = (acc_info.get("cookies") or "").strip()
@@ -1186,7 +1309,11 @@ class TikTokMetricsCollector:
             if not existing_cookie:
                 return self._sync_account_fast_embed(account_id, acc_info, existing_url, existing_cookie)
 
-            direct_res = self._sync_account_direct_insight(account_id, acc_info, existing_url, existing_cookie)
+            direct_res = self._sync_account_direct_insight(
+                account_id, acc_info, existing_url, existing_cookie, cancel_check=cancel_check
+            )
+            if _is_cancelled(cancel_check):
+                return _aborted()
             if not direct_res.get("needs_gpm"):
                 return direct_res
 
@@ -1208,7 +1335,9 @@ class TikTokMetricsCollector:
         country_code = detect_account_country(acc_info)
         note_label = (acc_info.get("gpm_note") or acc_info.get("phone_note") or "").strip()
         if country_code != "VN":
-            vpn_guard = ensure_vpn_for_country(country_code, ma_note=note_label)
+            vpn_guard = ensure_vpn_for_country(country_code, ma_note=note_label, cancel_check=cancel_check)
+            if _is_cancelled(cancel_check):
+                return _aborted()
             if not vpn_guard.get("success"):
                 logger.warning(f"[VPN GUARD] Blocked sync for account {account_id} ({country_code}): {vpn_guard.get('message')}")
                 return {
@@ -1217,6 +1346,8 @@ class TikTokMetricsCollector:
                     "message": vpn_guard.get("message")
                 }
 
+        if _is_cancelled(cancel_check):
+            return _aborted()
         gpm_res = self.gpm.start_profile(gpm_id)
         if not gpm_res.get("success"):
             return {

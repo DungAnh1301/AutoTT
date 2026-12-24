@@ -1195,13 +1195,15 @@ def _safe_cli_disconnect(cmd_path, flags, timeout_wait=4.0):
         _exit_vpn_transition()
 
 
-def _safe_cli_connect(cmd_path, server_slug, flags, max_probes=35):
+def _safe_cli_connect(cmd_path, server_slug, flags, max_probes=35, cancel_check=None):
     """
     Kết nối ExpressVPN CLI với số lần thăm dò 35 nhịp * 0.3s (~10.5s),
     phù hợp với các node quốc tế/ảo như pakistan.
     """
     _enter_vpn_transition()
     try:
+        if callable(cancel_check) and cancel_check():
+            return False, "Đã hủy quét"
         try:
             subprocess.run(f'{cmd_path} connect "{server_slug}"', shell=True, capture_output=True, timeout=15, creationflags=flags)
         except Exception:
@@ -1209,6 +1211,8 @@ def _safe_cli_connect(cmd_path, server_slug, flags, max_probes=35):
         is_conn = False
         last_st = ""
         for _ in range(max_probes):
+            if callable(cancel_check) and cancel_check():
+                return False, "Đã hủy quét"
             time.sleep(0.3)
             try:
                 st_res = subprocess.run(f'{cmd_path} get connectionstate', shell=True, capture_output=True, text=True, timeout=3, creationflags=flags)
@@ -1223,7 +1227,7 @@ def _safe_cli_connect(cmd_path, server_slug, flags, max_probes=35):
         _exit_vpn_transition()
 
 
-def _wait_for_network_route(max_wait=8.0):
+def _wait_for_network_route(max_wait=8.0, cancel_check=None):
     import socket, time
     """
     Chờ bảng định tuyến Windows (Routing Table & Default Gateway) thông hoàn toàn sau khi đổi VPN.
@@ -1232,6 +1236,8 @@ def _wait_for_network_route(max_wait=8.0):
     t0 = time.time()
     targets = [('1.1.1.1', 80), ('1.0.0.1', 80)]
     while time.time() - t0 < max_wait:
+        if callable(cancel_check) and cancel_check():
+            return False
         for ip, port in targets:
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1244,7 +1250,7 @@ def _wait_for_network_route(max_wait=8.0):
         time.sleep(0.4)
     return False
 
-def start_vpn_stage(ma_note, vpn_choice, log_signal=None, country_code=None, thread_id=1, target_region=None):
+def start_vpn_stage(ma_note, vpn_choice, log_signal=None, country_code=None, thread_id=1, target_region=None, cancel_check=None):
 
     """
 
@@ -1745,6 +1751,8 @@ def start_vpn_stage(ma_note, vpn_choice, log_signal=None, country_code=None, thr
 
             last_conn_state = "Disconnected"
             for idx_chain, chain_item in enumerate(failover_chain):
+                if callable(cancel_check) and cancel_check():
+                    return False, "Đã hủy quét"
                 server_slug = chain_item["slug"]
                 tier_label = chain_item["tier_label"]
                 dist_km = chain_item["distance_km"]
@@ -1762,17 +1770,27 @@ def start_vpn_stage(ma_note, vpn_choice, log_signal=None, country_code=None, thr
                     max_tries_here = 2 if len(failover_chain) <= 2 else 1
 
                 for try_c in range(1, max_tries_here + 1):
+                    if callable(cancel_check) and cancel_check():
+                        return False, "Đã hủy quét"
                     if try_c > 1:
                         write_log(f"🔄 [VPN Thử lại {try_c}/{max_tries_here}] Kết nối lại {server_slug.upper()}...")
                     _safe_cli_disconnect(cmd_path, flags)
-                    is_connected, last_conn_state = _safe_cli_connect(cmd_path, server_slug, flags, max_probes=35)
+                    if callable(cancel_check) and cancel_check():
+                        return False, "Đã hủy quét"
+                    is_connected, last_conn_state = _safe_cli_connect(
+                        cmd_path, server_slug, flags, max_probes=35, cancel_check=cancel_check
+                    )
+                    if callable(cancel_check) and cancel_check():
+                        return False, "Đã hủy quét"
                     if not is_connected:
                         write_log(
                             f"⚠️ [VPN] Cụm {server_slug.upper()} chưa kết nối được ở lần {try_c}/{max_tries_here} ({last_conn_state})."
                         )
                         continue
 
-                    route_ok = _wait_for_network_route(max_wait=8.0)
+                    route_ok = _wait_for_network_route(max_wait=8.0, cancel_check=cancel_check)
+                    if callable(cancel_check) and cancel_check():
+                        return False, "Đã hủy quét"
                     if route_ok or idx_chain == len(failover_chain) - 1:
                         set_slow_network_mode(False)
                         CURRENT_CONNECTED_VPN_SLUG = server_slug
@@ -1807,12 +1825,20 @@ def start_vpn_stage(ma_note, vpn_choice, log_signal=None, country_code=None, thr
             last_conn_state = "Disconnected"
 
             for idx_cand, server_slug in enumerate(same_country_pool):
+                if callable(cancel_check) and cancel_check():
+                    return False, "Đã hủy quét"
                 write_log(
                     f"🧪 [TEST CHỌN CỤM {idx_cand+1}/{len(same_country_pool)} - {prefix}] "
                     f"Đang kết nối & kiểm tra điều kiện cụm {server_slug.upper()}..."
                 )
                 _safe_cli_disconnect(cmd_path, flags)
-                is_connected, last_conn_state = _safe_cli_connect(cmd_path, server_slug, flags, max_probes=35)
+                if callable(cancel_check) and cancel_check():
+                    return False, "Đã hủy quét"
+                is_connected, last_conn_state = _safe_cli_connect(
+                    cmd_path, server_slug, flags, max_probes=35, cancel_check=cancel_check
+                )
+                if callable(cancel_check) and cancel_check():
+                    return False, "Đã hủy quét"
                 if not is_connected:
                     write_log(
                         f"⚠️ [KHÔNG ĐỦ ĐIỀU KIỆN] Cụm {server_slug.upper()} không kết nối được ({last_conn_state}) -> Đổi sang cụm khác cùng quốc gia {prefix}..."
@@ -1820,7 +1846,9 @@ def start_vpn_stage(ma_note, vpn_choice, log_signal=None, country_code=None, thr
                     LAST_FAILED_VPN_SLUG = server_slug
                     continue
 
-                route_ok = _wait_for_network_route(max_wait=8.0)
+                route_ok = _wait_for_network_route(max_wait=8.0, cancel_check=cancel_check)
+                if callable(cancel_check) and cancel_check():
+                    return False, "Đã hủy quét"
                 if not route_ok:
                     write_log(
                         f"⚠️ [KHÔNG ĐỦ ĐIỀU KIỆN] Cụm {server_slug.upper()} không thông định tuyến -> Đổi sang cụm khác cùng quốc gia {prefix}..."
@@ -1828,6 +1856,8 @@ def start_vpn_stage(ma_note, vpn_choice, log_signal=None, country_code=None, thr
                     LAST_FAILED_VPN_SLUG = server_slug
                     continue
 
+                if callable(cancel_check) and cancel_check():
+                    return False, "Đã hủy quét"
                 speed_res = measure_vpn_speed(timeout=2.0, bytes_count=262144)
                 up_speed = float(speed_res.get("speed_mb_s", 0.0) or 0.0)
                 up_mbps = float(speed_res.get("speed_mbps", 0.0) or 0.0)
@@ -1873,9 +1903,13 @@ def start_vpn_stage(ma_note, vpn_choice, log_signal=None, country_code=None, thr
                 reconn_ok = True
                 if CURRENT_CONNECTED_VPN_SLUG != best_same_country_slug:
                     _safe_cli_disconnect(cmd_path, flags)
-                    is_reconn, last_conn_state = _safe_cli_connect(cmd_path, best_same_country_slug, flags, max_probes=35)
+                    is_reconn, last_conn_state = _safe_cli_connect(
+                        cmd_path, best_same_country_slug, flags, max_probes=35, cancel_check=cancel_check
+                    )
+                    if callable(cancel_check) and cancel_check():
+                        return False, "Đã hủy quét"
                     if is_reconn:
-                        _wait_for_network_route(max_wait=8.0)
+                        _wait_for_network_route(max_wait=8.0, cancel_check=cancel_check)
                     else:
                         reconn_ok = False
                         write_log(f"❌ [VPN RECONNECT THẤT BẠI] Không kết nối lại được cụm {best_same_country_slug.upper()} ({last_conn_state}) -> Chuyển nhánh dự phòng!")
@@ -1902,13 +1936,19 @@ def start_vpn_stage(ma_note, vpn_choice, log_signal=None, country_code=None, thr
             # Phao cuối: cả quốc gia bảo trì -> thử sang quốc gia lân cận trong failover_chain
             neighbor_backups = [x for x in failover_chain if x["slug"] not in same_country_pool]
             for nb_item in neighbor_backups:
+                if callable(cancel_check) and cancel_check():
+                    return False, "Đã hủy quét"
                 nb_slug = nb_item["slug"]
                 write_log(
                     f"🛟 [CẢ NƯỚC BẢO TRÌ -> LÂN CẬN] Tạm thử {nb_slug.upper()} ({nb_item['tier_label']}, {nb_item['distance_km']} km)..."
                 )
                 _safe_cli_disconnect(cmd_path, flags)
-                is_connected, last_conn_state = _safe_cli_connect(cmd_path, nb_slug, flags, max_probes=35)
-                if is_connected and _wait_for_network_route(max_wait=8.0):
+                is_connected, last_conn_state = _safe_cli_connect(
+                    cmd_path, nb_slug, flags, max_probes=35, cancel_check=cancel_check
+                )
+                if callable(cancel_check) and cancel_check():
+                    return False, "Đã hủy quét"
+                if is_connected and _wait_for_network_route(max_wait=8.0, cancel_check=cancel_check):
                     CURRENT_CONNECTED_VPN_SLUG = nb_slug
                     LAST_FAILED_VPN_SLUG = None
                     CURRENT_VPN_INFO = {
@@ -2325,11 +2365,18 @@ def ensure_gpm_vpn_only_on_startup():
 
 
 def restore_expressvpn_split_on_exit():
-    """Chạy lúc đăng xong / dừng / tắt Tool: chỉ ngắt VPN, KHÔNG tắt Split Tunneling để GPM Chrome không thể vào mạng khi chưa bật VPN."""
+    """
+    Chạy lúc tắt Tool: ngắt VPN và TẮT LUÔN ExpressVPN Split Tunnel (VPN-Only GPM),
+    trả toàn bộ mạng máy tính về trạng thái bình thường. Lần mở Tool sau sẽ tự bật lại khi cần.
+    """
     if os.name != "nt":
         return
     try:
         disconnect_vpn("ExpressVPN")
+    except Exception:
+        pass
+    try:
+        set_expressvpn_split_mode(False)
     except Exception:
         pass
 

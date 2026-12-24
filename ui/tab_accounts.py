@@ -114,9 +114,14 @@ class SyncMetricsWorker(QThread):
         self.accounts = accounts
         self.force_gpm = force_gpm
         self._stop = False
+        self._cancel_event = threading.Event()
 
     def stop(self):
         self._stop = True
+        self._cancel_event.set()
+
+    def _is_cancelled(self) -> bool:
+        return bool(self._stop or self._cancel_event.is_set())
 
     def run(self):
         total = len(self.accounts)
@@ -132,7 +137,7 @@ class SyncMetricsWorker(QThread):
         try:
             # Tuần tự từng nick: quét ẩn dùng VPN toàn hệ thống của nick nên không chạy song song
             for idx, acc in enumerate(self.accounts, start=1):
-                if self._stop:
+                if self._is_cancelled():
                     break
                 note = acc.get("gpm_note") or acc.get("phone_note") or f"#{acc['id']}"
                 if self.force_gpm:
@@ -145,20 +150,25 @@ class SyncMetricsWorker(QThread):
                         gpm_id=acc.get("gpm_id", ""),
                         close_browser_after=True,
                         force_gpm=self.force_gpm,
+                        cancel_check=self._is_cancelled,
                     )
                 except Exception as exc:
                     res = {"success": False, "message": str(exc)}
                 if isinstance(res, dict) and res.get("success"):
                     ok_cnt += 1
+                elif isinstance(res, dict) and res.get("cancelled"):
+                    break
                 else:
                     fail_cnt += 1
+                if self._is_cancelled():
+                    break
                 self.progress_sig.emit(idx, total, f"Đã quét {note} ({idx}/{total})")
         finally:
             # Quét ẩn tự bật VPN cho nick ngoại -> quét xong trả VPN về trạng thái ban đầu
             if not self.force_gpm and not was_vpn_connected:
                 try:
                     from core.vpn_manager import get_current_vpn_status
-                    if get_current_vpn_status().get("connected"):
+                    if get_current_vpn_status().get("connected") or self._is_cancelled():
                         from core.uploader import vpn_engine
                         vpn_engine.disconnect_vpn(
                             vpn_choice="ExpressVPN CLI",

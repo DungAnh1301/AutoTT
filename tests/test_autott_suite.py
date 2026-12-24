@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
@@ -1143,16 +1143,39 @@ class TestAutoTTPostAudit(unittest.TestCase):
                 tab.deleteLater()
                 app.processEvents()
 
-    def test_36_ssmatool_insight_58d_query_and_true_30_day_sum(self):
+    def test_36_studio_window_30_day_sum_matches_frontend(self):
         from core.tiktok_metrics import TikTokMetricsCollector
 
         collector = TikTokMetricsCollector()
         script = TikTokMetricsCollector._INSIGHT_SCRIPT
         for token in TikTokMetricsCollector._INSIGHT_HISTORY_TYPES_58D:
             self.assertIn(token, script)
-        self.assertIn("days: 58, end_days: 1", script)
+        self.assertIn("const targetDays = 30", script)
+        self.assertIn("const days = 2 * targetDays + shift + 2", script)
+        self.assertIn("const endDays = 1 + shift", script)
         self.assertIn("aid=1988&app_language=en", script)
         self.assertIn("pastDay%22%3A28", script)
+
+        # Công thức cửa sổ ngày giống Studio frontend:
+        # UTC+7 (VN) -> n=0 -> days=62, end_days=1; timezone âm (US) khi ngày UTC đi trước local -> 63,2
+        self.assertEqual(
+            collector.get_insight_window_params(
+                30,
+                now_utc=datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc),
+                now_local=datetime(2026, 1, 1, 19, 0, tzinfo=timezone(timedelta(hours=7))),
+            ),
+            (62, 1),
+        )
+        self.assertEqual(
+            collector.get_insight_window_params(
+                30,
+                now_utc=datetime(2026, 1, 2, 4, 0, tzinfo=timezone.utc),
+                now_local=datetime(2026, 1, 1, 20, 0, tzinfo=timezone(timedelta(hours=-8))),
+            ),
+            (63, 2),
+        )
+        # Với target=28 phải tái tạo đúng request mặc định Studio đã ghi nhận: days=58, end_days=1
+        self.assertEqual(collector.get_insight_window_params(28, datetime(2026, 1, 1, tzinfo=timezone.utc), datetime(2026, 1, 1, tzinfo=timezone(timedelta(hours=7)))), (58, 1))
 
         today = date(2027, 1, 31)
         history_58 = [
@@ -1168,7 +1191,7 @@ class TestAutoTTPostAudit(unittest.TestCase):
         self.assertEqual(views, sum(range(1, 31)))
         self.assertEqual(followers, 77)
 
-        # Không có cột ngày: fallback đúng cửa sổ 30 ngày history[28:58] (không phải [29:57] thiếu 2 ngày)
+        # Không có cột ngày, toàn bộ entry OK: cộng đúng 30 entry gần nhất (29..58)
         history_no_date = [{"value": str(i + 1)} for i in range(58)]
         self.assertEqual(
             collector.parse_video_views_30d({"vv_history": history_no_date}, today),
@@ -1183,22 +1206,37 @@ class TestAutoTTPostAudit(unittest.TestCase):
         duplicate_day[-1] = dict(duplicate_day[-2])
         self.assertIsNone(collector.parse_video_views_30d({"vv_history": duplicate_day}, today))
 
-        # Payload thật của API insight: không có cột ngày, phần tử cuối {"status": 2} không có value
+        # Payload thật API insight: 58 entry, entry cuối {"status": 2}.
+        # Studio bỏ 1 dòng non-OK cuối rồi cộng 30 dòng gần nhất -> indices [27:57]
+        # (không phải [28:58] như bản cũ đang thiếu 1 ngày).
         live_history_58 = [{"status": 0, "value": str(i + 1)} for i in range(57)] + [{"status": 2}]
         self.assertEqual(
             collector.parse_video_views_30d({"vv_history": live_history_58}, today),
-            sum(range(29, 58)),
+            sum(range(28, 58)),
         )
-        # Payload days=30 (bản cũ) cũng có phần tử cuối status=2
+        # Payload 62 entry (days=62, end_days=1): 4 entry cũ thêm vào đầu không ảnh hưởng 30 ngày cuối
+        live_history_62 = [{"status": 0, "value": "999"}] * 4 + live_history_58
+        self.assertEqual(
+            collector.parse_video_views_30d({"vv_history": live_history_62}, today),
+            sum(range(28, 58)),
+        )
+        # Payload days=30 cũ mà entry cuối status=2 chỉ còn 29 ngày sẵn sàng -> từ chối
         live_history_30 = live_history_58[28:57] + [{"status": 2}]
         self.assertEqual(len(live_history_30), 30)
-        self.assertEqual(
-            collector.parse_video_views_30d({"vv_history": live_history_30}, today),
-            sum(range(29, 58)),
-        )
+        self.assertIsNone(collector.parse_video_views_30d({"vv_history": live_history_30}, today))
         # Thiếu value mà không có status -> payload lỗi, từ chối
         broken_history = [{"status": 0, "value": "1"} for _ in range(57)] + [{}]
         self.assertIsNone(collector.parse_video_views_30d({"vv_history": broken_history}, today))
+
+        # Regression với dữ liệu API thật đã lưu của US-511-3 (17,634) và US-511-1 (73,322)
+        real_511_3 = [222, 274, 164, 271, 207, 162, 161, 142, 103, 80, 162, 190, 123, 129, 115, 247, 113, 154, 229, 134, 100, 179, 287, 116, 151, 224, 237, 125, 150, 168, 164, 174, 129, 172, 103, 99, 93, 165, 74, 94, 80, 61, 32, 44, 67, 41, 94, 30, 260, 561, 1378, 694, 411, 1433, 1475, 7891, 1372]
+        real_511_1 = [2441, 7574, 6600, 3231, 2133, 1948, 2968, 3489, 3534, 138993, 105478, 86016, 130405, 50045, 33938, 41194, 20087, 13829, 13455, 15760, 13041, 31961, 10286, 3141, 3049, 5236, 4812, 5773, 5082, 2235, 1886, 1610, 1599, 2360, 2072, 1908, 1321, 1339, 1429, 1569, 2298, 1722, 1674, 1498, 1346, 1267, 1278, 2594, 4007, 2992, 4210, 4029, 3305, 2786, 4067, 2502, 1564]
+        for aid, vals, expected in ((58, real_511_3, 17634), (57, real_511_1, 73322)):
+            with self.subTest(account_id=aid):
+                hist58 = [{"status": 0, "value": str(v)} for v in vals] + [{"status": 2}]
+                hist62 = [{"status": 0, "value": "0"}] * 4 + hist58
+                self.assertEqual(collector.parse_video_views_30d({"vv_history": hist58}, today), expected)
+                self.assertEqual(collector.parse_video_views_30d({"vv_history": hist62}, today), expected)
 
     def test_37_gpm_start_profile_uses_extended_timeout(self):
         from unittest.mock import Mock, patch
@@ -1237,8 +1275,9 @@ class TestAutoTTPostAudit(unittest.TestCase):
         reqs = _json.loads(query["type_requests"][0])
         self.assertEqual(len(reqs), 8)
         self.assertEqual([r["insigh_type"] for r in reqs[:7]], list(TikTokMetricsCollector._INSIGHT_HISTORY_TYPES_58D))
+        expected_window = TikTokMetricsCollector.get_insight_window_params(30)
         for r in reqs[:7]:
-            self.assertEqual((r["days"], r["end_days"]), (58, 1))
+            self.assertEqual((r["days"], r["end_days"]), expected_window)
         self.assertEqual(reqs[7], {"insigh_type": "follower_num"})
 
         cookie = "sessionid=secret123; ttwid=abc; msToken=xyz"
@@ -1251,16 +1290,19 @@ class TestAutoTTPostAudit(unittest.TestCase):
         self.assertIn('"macOS"', headers["sec-ch-ua-platform"])
         self.assertEqual(headers["cookie"], cookie)
 
-        fake_proc = Mock(
-            returncode=0,
-            stdout='{"status_code":0,"vv_history":[]}\n__AUTOTT_DIRECT_HTTP_CODE__:200',
-            stderr="",
+        fake_proc = Mock()
+        fake_proc.returncode = 0
+        fake_proc.poll.return_value = 0
+        fake_proc.communicate.return_value = (
+            '{"status_code":0,"vv_history":[]}\n__AUTOTT_DIRECT_HTTP_CODE__:200',
+            "",
         )
+        fake_proc.kill = Mock()
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "curl.exe"
             exe.write_bytes(b"")
             with (
-                patch("core.tiktok_metrics.subprocess.run", return_value=fake_proc) as run_mock,
+                patch("core.tiktok_metrics.subprocess.Popen", return_value=fake_proc) as popen_mock,
                 patch.dict(os.environ, {
                     "HTTPS_PROXY": "http://127.0.0.1:18120",
                     "HTTP_PROXY": "http://127.0.0.1:18120",
@@ -1275,7 +1317,7 @@ class TestAutoTTPostAudit(unittest.TestCase):
                 )
         self.assertEqual((status, err), (200, ""))
         self.assertIn('"status_code":0', body)
-        argv = run_mock.call_args.args[0]
+        argv = popen_mock.call_args.args[0]
         joined_argv = " ".join(str(a) for a in argv)
         self.assertNotIn("secret123", joined_argv)
         self.assertNotIn("msToken=xyz", joined_argv)
@@ -1283,11 +1325,28 @@ class TestAutoTTPostAudit(unittest.TestCase):
         self.assertIn("--noproxy", argv)
         self.assertIn("--max-time", argv)
         self.assertIn("--connect-timeout", argv)
-        kwargs = run_mock.call_args.kwargs
-        self.assertIn('header = "cookie: sessionid=secret123; ttwid=abc; msToken=xyz"', kwargs["input"])
-        self.assertIn('url = "https://www.tiktok.com/aweme/v2/data/insight/"', kwargs["input"])
+        kwargs = popen_mock.call_args.kwargs
+        sent_input = fake_proc.communicate.call_args.kwargs.get("input", "")
+        self.assertIn('header = "cookie: sessionid=secret123; ttwid=abc; msToken=xyz"', sent_input)
+        self.assertIn('url = "https://www.tiktok.com/aweme/v2/data/insight/"', sent_input)
         self.assertNotIn("HTTPS_PROXY", kwargs["env"])
         self.assertNotIn("HTTP_PROXY", kwargs["env"])
+
+        # cancel_check trả True -> hủy ngay, không gọi Popen
+        with tempfile.TemporaryDirectory() as tmp_cancel:
+            exe_cancel = Path(tmp_cancel) / "curl.exe"
+            exe_cancel.write_bytes(b"")
+            with patch("core.tiktok_metrics.subprocess.Popen") as popen_cancel:
+                status_c, _, err_c = _run_curl_insight_request(
+                    "https://www.tiktok.com/aweme/v2/data/insight/",
+                    headers,
+                    timeout=5,
+                    curl_exe=str(exe_cancel),
+                    cancel_check=lambda: True,
+                )
+        self.assertEqual(status_c, 0)
+        self.assertIn("hủy", err_c.lower())
+        popen_cancel.assert_not_called()
 
         # status_code=8 (Login expired) -> needs_gpm=True để fallback GPM Chrome
         with (
@@ -1302,17 +1361,18 @@ class TestAutoTTPostAudit(unittest.TestCase):
         self.assertTrue(expired["needs_gpm"])
         self.assertEqual(expired["status_code"], 8)
 
-        # Live-shaped payload: 58 entries, last {"status":2} -> 30-day window [28:58]
+        # Live-shaped payload: 58 entries, last {"status":2} -> Studio trims 1 then sums last 30 [27:57]
         live_hist = [{"status": 0, "value": str(i + 1)} for i in range(57)] + [{"status": 2}]
         live_payload = {"status_code": 0, "vv_history": live_hist, "follower_num": {"value": 35}}
         with (
             patch("core.uploader.vpn_engine.get_direct_http_helper_path", return_value=r"C:\Windows\System32\curl.exe"),
-            patch("core.tiktok_metrics._run_curl_insight_request", return_value=(200, _json.dumps(live_payload), "")),
+            patch("core.tiktok_metrics._run_curl_insight_request", return_value=(200, _json.dumps(live_payload), "")) as curl_m,
         ):
             ok_res = collector.fetch_insight_direct_http(cookie)
         self.assertTrue(ok_res["ok"], ok_res)
-        self.assertEqual(ok_res["views_30d"], sum(range(29, 58)))
+        self.assertEqual(ok_res["views_30d"], sum(range(28, 58)))
         self.assertEqual(ok_res["followers"], 35)
+        self.assertIn("cancel_check", curl_m.call_args.kwargs)
 
     def test_39_hidden_direct_scan_updates_views_without_gpm(self):
         import json as _json
@@ -1328,7 +1388,7 @@ class TestAutoTTPostAudit(unittest.TestCase):
                 followers=10, views_7d=4000, country_code="US",
             )
             hist = [{"status": 0, "value": str(i + 1)} for i in range(57)] + [{"status": 2}]
-            expected_views = sum(range(29, 58))
+            expected_views = sum(range(28, 58))
             payload = {"status_code": 0, "vv_history": hist, "follower_num": {"value": 35}}
             fake_curl = Path(tmp) / "curl.exe"
             fake_curl.write_bytes(b"")
@@ -1365,7 +1425,10 @@ class TestAutoTTPostAudit(unittest.TestCase):
             self.assertEqual(saved["views_7d"], expected_views)
             self.assertEqual(saved["video_count"], 12)
             self.assertTrue(saved["views_30d_checked_at"])
-            vpn_guard.assert_called_once_with("US", ma_note="US-501-2")
+            vpn_guard.assert_called_once()
+            self.assertEqual(vpn_guard.call_args.args, ("US",))
+            self.assertEqual(vpn_guard.call_args.kwargs["ma_note"], "US-501-2")
+            self.assertIn("cancel_check", vpn_guard.call_args.kwargs)
             curl_mock.assert_called_once()
             self.assertEqual(curl_mock.call_args.args[0], collector.build_insight_url())
             self.assertEqual(curl_mock.call_args.args[1]["cookie"], "sessionid=abc; ttwid=xyz; msToken=123")
@@ -1553,6 +1616,48 @@ class TestAutoTTPostAudit(unittest.TestCase):
         self.assertTrue(sync_mock.call_args.kwargs["force_gpm"])
         st_mock.assert_not_called()
         disc_mock.assert_not_called()
+
+    def test_44_exit_cleanup_disables_vpn_split_and_cancel_stops_worker(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication
+        from core.uploader import vpn_engine
+        from ui.tab_accounts import SyncMetricsWorker
+
+        # Tắt tool: ngắt VPN VÀ tắt luôn Split Tunnel (không giữ bật như bản cũ)
+        with (
+            patch.object(vpn_engine, "disconnect_vpn") as disc_mock,
+            patch.object(vpn_engine, "set_expressvpn_split_mode") as split_mock,
+        ):
+            vpn_engine.restore_expressvpn_split_on_exit()
+        disc_mock.assert_called_once_with("ExpressVPN")
+        split_mock.assert_called_once_with(False)
+
+        # Bấm Dừng / đóng tool: worker dừng hợp tác, không chạy tiếp nick sau
+        _app = QApplication.instance() or QApplication([])
+        accounts = [
+            {"id": 1, "gpm_id": "gpm-1", "gpm_note": "US-1"},
+            {"id": 2, "gpm_id": "gpm-2", "gpm_note": "US-2"},
+        ]
+        calls = []
+        worker = SyncMetricsWorker(accounts, force_gpm=False)
+
+        def fake_sync(**kwargs):
+            calls.append(kwargs["account_id"])
+            self.assertTrue(callable(kwargs.get("cancel_check")))
+            worker.stop()
+            return {"success": True}
+
+        done = []
+        worker.finished_sig.connect(lambda ok, fail: done.append((ok, fail)))
+        with (
+            patch("ui.tab_accounts.tiktok_metrics_collector.sync_account", side_effect=fake_sync),
+            patch("core.vpn_manager.get_current_vpn_status", return_value={"connected": False}),
+            patch("core.uploader.vpn_engine.disconnect_vpn") as worker_disc,
+        ):
+            worker.run()
+        self.assertEqual(calls, [1])
+        self.assertEqual(done, [(1, 0)])
+        worker_disc.assert_called_once()
 
 
 if __name__ == "__main__":

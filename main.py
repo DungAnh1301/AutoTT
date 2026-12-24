@@ -49,6 +49,14 @@ def _ensure_admin_on_startup():
         import subprocess
         if ctypes.windll.shell32.IsUserAnAdmin():
             return
+        # Nếu máy đã được cấp quyền tối ưu từ lần trước (NetworkList + ExpressVPN Split Control)
+        # thì chạy quyền User thường là đủ -> KHÔNG xin UAC mỗi lần mở tool (tránh bị Windows/policy chặn python).
+        try:
+            from core.uploader import vpn_engine as _v32_vpn
+            if _v32_vpn.has_full_vpn_optimization():
+                return
+        except Exception:
+            pass
         exe = sys.executable
         if getattr(sys, "frozen", False):
             params = subprocess.list2cmdline(sys.argv[1:])
@@ -61,6 +69,8 @@ def _ensure_admin_on_startup():
         rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, str(BASE_DIR), 1)
         if rc > 32:
             sys.exit(0)
+        # rc <= 32: UAC bị hủy / Windows chặn nâng quyền -> vẫn chạy tiếp quyền User thường,
+        # không hiện lỗi "block python" hay crash khởi động.
     except SystemExit:
         raise
     except Exception:
@@ -144,7 +154,13 @@ def main():
         window.setWindowIcon(app_icon)
     window.show()
 
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    try:
+        from ui.main_window import wait_for_detached_shutdown_threads
+        wait_for_detached_shutdown_threads(timeout_ms=120000)
+    except Exception:
+        pass
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

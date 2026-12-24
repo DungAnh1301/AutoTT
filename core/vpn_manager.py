@@ -440,7 +440,7 @@ def detect_account_country(account: Dict[str, Any]) -> str:
     return "VN"
 
 
-def ensure_vpn_for_country(country_code: str, ma_note: str = "") -> Dict[str, Any]:
+def ensure_vpn_for_country(country_code: str, ma_note: str = "", cancel_check=None) -> Dict[str, Any]:
     """
     Safety guard before opening GPM for foreign accounts:
     - If country_code == 'VN', returns success immediately.
@@ -459,8 +459,9 @@ def ensure_vpn_for_country(country_code: str, ma_note: str = "") -> Dict[str, An
             vpn_choice="ExpressVPN (CLI)",
             log_signal=None,
             country_code=code,
+            cancel_check=cancel_check,
         )
-        if ok:
+        if ok and not (callable(cancel_check) and cancel_check()):
             used_slug = (v32_vpn.CURRENT_CONNECTED_VPN_SLUG or "").strip()
             return {
                 "success": True,
@@ -471,7 +472,7 @@ def ensure_vpn_for_country(country_code: str, ma_note: str = "") -> Dict[str, An
         return {
             "success": False,
             "country_code": code,
-            "message": f"⛔ CHẶN MỞ GPM! {detail}",
+            "message": detail if (callable(cancel_check) and cancel_check()) else f"⛔ CHẶN MỞ GPM! {detail}",
         }
     except Exception:
         pass

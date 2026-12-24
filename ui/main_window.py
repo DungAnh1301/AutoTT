@@ -53,6 +53,16 @@ from ui.tab_youtube_sources import TabYouTubeSources
 _DETACHED_SHUTDOWN_THREADS = []
 
 
+def wait_for_detached_shutdown_threads(timeout_ms: int = 120000):
+    """Chờ các QThread đã gỡ parent lúc đóng cửa sổ (tránh QtFatalMsg: QThread destroyed while running)."""
+    for w in list(_DETACHED_SHUTDOWN_THREADS):
+        try:
+            if w.isRunning():
+                w.wait(int(timeout_ms))
+        except Exception:
+            pass
+
+
 class _GpmPingWorker(QThread):
     status_ready = Signal(bool, int)
 
@@ -188,6 +198,27 @@ class MainWindow(QMainWindow):
         except RuntimeError:
             pass
 
+    @staticmethod
+    def _run_shutdown_vpn_cleanup(timeout_sec: float = 20.0):
+        """Ngắt VPN + tắt Split Tunnel khi đóng tool; chạy nền nhưng chờ hoàn tất để chắc chắn tính năng đã tắt."""
+        try:
+            from core.uploader import vpn_engine as v32_vpn
+        except Exception:
+            return
+        done = threading.Event()
+
+        def _cleanup():
+            try:
+                v32_vpn.restore_expressvpn_split_on_exit()
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        th = threading.Thread(target=_cleanup, daemon=True)
+        th.start()
+        th.join(max(1.0, float(timeout_sec)))
+
     def closeEvent(self, event):
         if hasattr(self, "status_timer") and self.status_timer.isActive():
             self.status_timer.stop()
@@ -248,14 +279,12 @@ class MainWindow(QMainWindow):
                             w.stop()
                     except Exception:
                         pass
-                    self._safe_wait_or_detach_thread(w, 1500)
+                    # Worker quét ẩn có cancel_check (curl/VPN/embed) nên thường dừng < 1s;
+                    # chờ rộng tay hơn để không phải detach QThread đang chạy.
+                    self._safe_wait_or_detach_thread(w, 8000 if attr == "sync_worker" else 1500)
         if not getattr(self, "_is_reloading", False) and "unittest" not in sys.modules and os.environ.get("AUTOTT_NO_UAC") != "1":
             if os.environ.get("AUTOTT_RELOADING") != "1":
-                try:
-                    from core.uploader import vpn_engine as v32_vpn
-                    v32_vpn.restore_expressvpn_split_on_exit()
-                except Exception:
-                    pass
+                self._run_shutdown_vpn_cleanup(timeout_sec=20.0)
         super().closeEvent(event)
 
     def init_ui(self):
