@@ -67,6 +67,9 @@ try {
     Copy-Item -Force (Join-Path $root "countries.txt") (Join-Path $stage "countries.txt")
     Copy-Item -Force (Join-Path $root "README.md") (Join-Path $stage "README.md")
     Copy-Item -Force (Join-Path $root "PORTABLE_README.txt") (Join-Path $stage "PORTABLE_README.txt")
+    if (Test-Path -LiteralPath (Join-Path $root "AutoTT-Migrate-Data.bat")) {
+        Copy-Item -Force (Join-Path $root "AutoTT-Migrate-Data.bat") (Join-Path $stage "AutoTT-Migrate-Data.bat")
+    }
 
     Write-Host "[3/5] Staging Deno & Proxy Engine..."
     $denoDst = Join-Path $stage "bin\deno.exe"

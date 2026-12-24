@@ -27,6 +27,14 @@ CAN CAI THEM TREN MAY MOI (DE DUNG DAY DU TINH NANG)
 - Cookie YouTube / API key / tai khoan TikTok: KHONG kem trong bo cai.
   Hay mo phan Cai dat trong tool de nhap cau hinh cua ban.
 
+CHUYEN DU LIEU TU BAN CU (v1.3.0 / v1.3.1)
+-------------------------------------------
+- Tai file AutoTT-Migrate-Data.bat trong muc Release (hoac file co san trong thu muc AutoTT).
+- Dat file BAT vao thu muc chua AutoTT.exe cua ban moi roi nhan dup.
+- Tool se tu tim thu muc AutoTT cu; neu chua tim thay se hien hop thoai chon thu muc co data\autott.db.
+- Tu dong copy database (SQLite Online Backup, an toan ca khi dang co WAL/dang chay), file JSON cau hinh, cookie YouTube, bin\agy.exe, avatars/backups.
+- Du lieu dang co trong thu muc moi (neu co) se duoc backup vao data\backups\pre_migrate_<thoi gian>\ truoc khi ghi de.
+
 LUU Y
 -----
 - Khong kem database, cookie, API key hay du lieu ca nhan nao.

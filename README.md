@@ -59,6 +59,7 @@ Máy mới sẽ tự tạo CSDL và cấu hình mặc định ở lần chạy �
    - Thuật toán Đào Sâu 3 Tầng (`yt-dlp` + `bin/deno.exe` + `youtube_cookies.txt`) kết hợp Cache SQLite siêu tốc.
    - Mọi `video_id` đã Render & Đăng đều lưu cứng `COMPLETED` vĩnh viễn, tuyệt đối không bao giờ đăng lại.
 - **Tự động cập nhật:** mỗi lần mở/khởi động lại AutoTT sẽ tự kiểm tra GitHub Release mới; nếu có bản mới sẽ tự tải, cài và khởi động lại (không hỏi xác nhận), giữ nguyên dữ liệu/cấu hình. Nếu đang Render/Upload sẽ chờ xong job rồi mới cập nhật. Có nút **Kiểm tra cập nhật** ở thanh bên và tab Hệ thống.
+- **Chuyển dữ liệu từ bản cũ (v1.3.0/v1.3.1):** tải file **`AutoTT-Migrate-Data.bat`** trong mục Release, thả vào thư mục chứa `AutoTT.exe` của bản mới rồi nhấp đúp (hoặc kéo-thả thư mục AutoTT cũ vào file BAT). Tool tự tìm thư mục cũ, dùng SQLite Online Backup để copy an toàn cả DB đang có WAL/đang chạy, tự backup dữ liệu cũ trong thư mục mới, copy cấu hình + cookie + `agy.exe`, rồi báo hoàn tất.
 3. **Chạy Cuốn Chiếu "Render Cái Đăng Luôn" (`Tab 3` + `Tab 4`)**
    - Tải trước video YouTube gối đầu bằng mạng gốc VN ➔ Render 9:16 Chia Part GPU NVENC (CapCut 20dB Limiter, Blur/Crop, Lọc màu, Thẻ Tiêu Đề bo góc đa ngôn ngữ) ➔ Đẩy sang mở GPM + VPN đăng lên TikTok Studio ngay khi xong từng kênh và tự xóa sạch file `.mp4`.
 
