@@ -1,0 +1,33 @@
+AutoTT v1.3.0 - BAN PORTABLE (Windows 10/11 64-bit)
+====================================================
+
+CACH CHAY
+---------
+1. Giai nen toan bo thu muc AutoTT ra mot noi bat ky (vd: D:\AutoTT).
+2. Mo thu muc AutoTT, chay AutoTT.exe (hoac Run-AutoTT.bat).
+3. Lan dau chay, tool se tu tao database va cau hinh tai thu muc data\.
+
+DA KEM SAN TRONG BO CAI
+-----------------------
+- Python runtime + PySide6 + cac thu vien can thiet
+- FFmpeg + FFprobe (thu muc bin\)
+- Deno (bin\deno.exe) cho yt-dlp
+- Sing-box + Proxy Engine (proxy_engine\)
+
+CAN CAI THEM TREN MAY MOI (DE DUNG DAY DU TINH NANG)
+----------------------------------------------------
+- GPMLogin (de mo profile va dang TikTok Studio)
+- ExpressVPN (de doi IP theo quoc gia)
+- Cookie YouTube / API key / tai khoan TikTok: KHONG kem trong bo cai.
+  Hay mo phan Cai dat trong tool de nhap cau hinh cua ban.
+
+LUU Y
+-----
+- Khong kem database, cookie, API key hay du lieu ca nhan nao.
+- Neu can mang du lieu tu may cu, hay copy thu cong:
+    data\autott.db
+    data\app_settings.json
+  qua may moi (khong chia se cong khai).
+- Tinh nang dat tieu de AI tu dong la tuy chon: neu may co Codex CLI /
+  Antigravity CLI / Gemini CLI thi tool se dung; neu khong co, tool dung
+  tieu de goc va van render/dang binh thuong.

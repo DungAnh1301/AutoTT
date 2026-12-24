@@ -1,0 +1,14 @@
+# Core UI Framework
+PySide6>=6.6.0
+
+# Network & APIs
+requests>=2.31.0
+curl_cffi>=0.7.0
+
+# YouTube & Media Processing
+yt-dlp>=2024.0.0
+Pillow>=10.0.0
+
+# Browser Automation & Process Management (GPM, VPN & TikTok Studio)
+selenium>=4.20.0
+psutil>=5.9.0

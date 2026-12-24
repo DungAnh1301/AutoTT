@@ -1,0 +1,833 @@
+# -*- coding: utf-8 -*-
+"""
+End-to-End Automated Test Suite for AutoTT v1.1 (Post 3-AI Audit).
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import date, timedelta
+from pathlib import Path
+
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+os.environ["AUTOTT_NO_UAC"] = "1"
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from core.ai_title_writer import discover_local_clis, split_title_and_hashtags
+from core.gpu_checker import resolve_ffmpeg_binary
+from core.video_renderer import ffprobe_media_info, render_youtube_job
+from core.pipeline_runner import count_ready_unuploaded_folders
+from core.source_service import normalize_youtube_input
+from data.db_manager import DatabaseManager
+
+
+def daily_video_views(total):
+    return [
+        {"date": (date.today() - timedelta(days=offset)).isoformat(), "value": total if offset == 1 else 0}
+        for offset in range(1, 31)
+    ]
+
+
+class TestAutoTTPostAudit(unittest.TestCase):
+    def test_01_local_cli_discovery_and_title_split(self):
+        clis = discover_local_clis()
+        # Phải phát hiện được các CLI Local thực tế trên máy mà không cần API Key
+        self.assertTrue(any(clis.values()), msg=f"Expected at least 1 local CLI, got {clis}")
+        disp, tags = split_title_and_hashtags("Niesamowite Odkrycie w Krakowie #polska #dc #viral", "Fallback")
+        self.assertEqual(disp, "Niesamowite Odkrycie w Krakowie")
+        self.assertEqual(tags, "#polska #dc #viral")
+
+    def test_02_hot_swap_dedupe_and_two_strike_broken_exclusion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "test_autott.db")
+            yt1 = db.upsert_youtube_channel("https://www.youtube.com/@ChanOne", name="Chan One", country_code="US")
+            yt2 = db.upsert_youtube_channel("https://www.youtube.com/@ChanReserve", name="Chan Reserve", country_code="US", pool_status="reserve")
+
+            aid = db.add_tiktok_account(
+                phone_note="US-01-1", gpm_note="US-01-1", gpm_id="gpm-001",
+                youtube_channel_id=yt1, followers=120, views_7d=500,
+            )
+            db.cache_youtube_videos(yt1, [
+                {"video_id": "broken_vid_99", "title_original": "Corrupt Video", "video_url": "https://youtube.com/watch?v=broken_vid_99"},
+                {"video_id": "good_vid_01", "title_original": "Good Video", "video_url": "https://youtube.com/watch?v=good_vid_01"},
+            ])
+
+            # Thử hỏng 2 lần -> broken_vid_99 phải tự động bị gắn is_excluded=1!
+            j1 = db.reserve_video_job(aid, "US-01-1", yt1, {"video_id": "broken_vid_99"})
+            self.assertFalse(db.record_video_job_failure(j1, "broken_vid_99", "Corrupt stream 1"))
+            j2 = db.reserve_video_job(aid, "US-01-1", yt1, {"video_id": "broken_vid_99"})
+            self.assertTrue(db.record_video_job_failure(j2, "broken_vid_99", "Corrupt stream 2"))
+
+            cached_valid = [v["video_id"] for v in db.get_cached_youtube_videos(yt1)]
+            self.assertNotIn("broken_vid_99", cached_valid)
+            self.assertIn("good_vid_01", cached_valid)
+
+            # Khóa COMPLETED vĩnh viễn good_vid_01
+            jg = db.reserve_video_job(aid, "US-01-1", yt1, {"video_id": "good_vid_01"})
+            db.update_video_job_state(jg, "COMPLETED")
+            self.assertIsNone(db.reserve_video_job(aid, "US-01-1", yt1, {"video_id": "good_vid_01"}))
+
+            # Đổi nóng sang Kho Dự Bị
+            swap = db.swap_account_to_reserve_channel(aid, reason="low_views")
+            self.assertTrue(swap["success"])
+            self.assertEqual(db.get_tiktok_account(aid)["source_change_count"], 1)
+
+    def test_03_windowed_silence_render_backpressure_and_finally_cleanup(self):
+        ffmpeg_bin = resolve_ffmpeg_binary()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            raw_mp4 = tmp_p / "yt_sample99.mp4"
+            out_dir = tmp_p / "outputs"
+
+            # Tạo video 8 giây để kiểm tra cắt 2 Part + xóa raw + đếm backpressure
+            subprocess.run([
+                ffmpeg_bin, "-hide_banner", "-y",
+                "-f", "lavfi", "-i", "testsrc=duration=8:size=1280x720:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=8",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", str(raw_mp4),
+            ], check=True, capture_output=True)
+
+            res = render_youtube_job(
+                job_info={
+                    "job_id": 101,
+                    "account_id": 1,
+                    "account_note": "US-TEST-01",
+                    "youtube_channel_id": 1,
+                    "video_id": "sample99",
+                    "title_original": "Original Test Title #shorts",
+                    "country_code": "US",
+                },
+                raw_video_path=str(raw_mp4),
+                render_cfg={
+                    "split_mode": "single",
+                    "bg_style": "Mờ Zoom (Blur)",
+                    "blur_bg": True,
+                    "speed_mode": "1.05x",
+                    "limiter_20db": True,
+                    "show_header": True,
+                    "ai_title_mode": "keep_original",
+                    "force_cpu": True,
+                },
+                output_base_dir=out_dir,
+                cleanup_raw_after=True,
+            )
+            self.assertTrue(res["success"])
+            self.assertFalse(raw_mp4.exists())
+            self.assertEqual(count_ready_unuploaded_folders(out_dir), 1)
+
+            # Kiểm tra raw file cũng phải bị xóa sạch ngay cả khi truyền file hỏng!
+            bad_raw = tmp_p / "yt_corrupt.mp4"
+            bad_raw.write_bytes(b"not_a_real_mp4")
+            res_bad = render_youtube_job(
+                job_info={"account_note": "US-TEST-01", "video_id": "corrupt"},
+                raw_video_path=str(bad_raw),
+                render_cfg={"force_cpu": True},
+                output_base_dir=out_dir,
+                cleanup_raw_after=True,
+            )
+            self.assertFalse(res_bad["success"])
+            self.assertFalse(bad_raw.exists())
+
+    def test_04_headless_gui_5_tabs_and_vpn_countries_dialog(self):
+        from PySide6.QtWidgets import QApplication
+        from core.vpn_manager import load_country_map
+        from ui.dialog_manage_countries import ManageCountriesDialog
+        from ui.main_window import MainWindow
+
+        global _GLOBAL_TEST_QT_APP
+        _GLOBAL_TEST_QT_APP = QApplication.instance() or QApplication([])
+        cmap = load_country_map()
+        self.assertIn("US", cmap)
+
+        win = MainWindow()
+        for tab_idx in range(5):
+            win.switch_tab(tab_idx)
+            self.assertIsNotNone(win._tab_instances.get(tab_idx))
+
+        dlg = ManageCountriesDialog(win, select_code="US")
+        self.assertGreater(dlg.codes_list.count(), 0)
+        dlg.close()
+        dlg.deleteLater()
+
+        win.close()
+        win.deleteLater()
+        _GLOBAL_TEST_QT_APP.processEvents()
+
+    def test_05_db_ai_analysis_and_empty_id_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "test_ai_cols.db")
+            aid = db.add_tiktok_account(phone_note="US-99", gpm_note="US-99", gpm_id="gpm-99")
+            ok = db.update_tiktok_account_ai_analysis(aid, "fit: high", "key1, key2")
+            self.assertTrue(ok)
+            acc = db.get_tiktok_account(aid)
+            self.assertEqual(acc["ai_content_fit"], "fit: high")
+            self.assertEqual(db.delete_tiktok_accounts([0]), 0)
+            self.assertEqual(db.set_accounts_pinned_vpn([0], "usa-new-york"), 0)
+            self.assertEqual(db.set_accounts_source_change_count([0], 1), 0)
+
+    def test_06_native_uploader_dates_proxy_catalog_and_geo_isolation(self):
+        from core.uploader import tiktok_studio, vpn_engine
+        from core.uploader.geo_proximities import build_geo_failover_chain
+        from core.uploader.proxy_engine import proxy_farm_manager
+
+        self.assertNotIn("vpn_manager", sys.modules)
+        self.assertFalse(tiktok_studio.dates_match("", "2026-12-09"))
+        self.assertFalse(tiktok_studio.dates_match("2026-12-09", ""))
+        self.assertTrue(tiktok_studio.dates_match("2026-12-09", "2026-12-09"))
+
+        express_map = proxy_farm_manager.get_expressvpn_servers_by_country()
+        self.assertIsInstance(express_map, dict)
+        self.assertGreater(len(express_map), 0)
+        with self.assertRaises(ValueError):
+            proxy_farm_manager.pick_server("expressvpn", "ZZ_NO_SUCH_COUNTRY")
+
+        chain = build_geo_failover_chain(
+            "TL",
+            "thailand",
+            {"TL": ["thailand"], "SG": ["singapore-cbd"], "VN": ["vietnam"]},
+        )
+        slugs = [c["slug"] for c in chain]
+        self.assertNotIn("vietnam", slugs)
+        self.assertIsNotNone(vpn_engine)
+
+    def test_07_srt_escape_and_tiktok_metrics_imports(self):
+        from core import tiktok_metrics
+        from core.srt_helper import escape_ffmpeg_sub_path
+
+        self.assertTrue(hasattr(tiktok_metrics, "os"))
+        self.assertTrue(hasattr(tiktok_metrics, "requests"))
+        esc = escape_ffmpeg_sub_path(r"E:\AutoTT\temp\sub[1],test;a.srt")
+        self.assertIn(r"\[1\]", esc)
+        self.assertIn(r"\,", esc)
+        self.assertIn(r"\;", esc)
+
+    def test_08_ui_swap_signature_and_clean_packaging(self):
+        import inspect
+        from ui.dialog_swap_youtube import SwapYouTubeChannelDialog
+
+        sig = inspect.signature(SwapYouTubeChannelDialog._on_probe_done)
+        self.assertEqual(len(sig.parameters), 7)  # self + 6 signal args
+
+        spec_txt = (ROOT_DIR / "AutoTT.spec").read_text(encoding="utf-8")
+        self.assertNotIn('(os.path.join(project_dir, "config"), "config")', spec_txt)
+        stage_txt = (ROOT_DIR / "stage_dist.ps1").read_text(encoding="utf-8")
+        self.assertIn("$IncludeLocalData", stage_txt)
+        self.assertIn("core\\uploader\\proxy_engine", stage_txt)
+
+    def test_09_auto_pick_unused_reserve_button(self):
+        from unittest import mock
+        from PySide6.QtWidgets import QApplication
+        from ui.dialog_youtube_editor import YouTubeChannelEditorDialog
+
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            db = DatabaseManager(Path(tmp) / "test_auto_pick.db")
+            yt_used = db.upsert_youtube_channel("https://www.youtube.com/@UsedChan", name="Used Chan", country_code="US")
+            yt_free_us = db.upsert_youtube_channel("https://www.youtube.com/@FreeUS", name="Free US", country_code="US", pool_status="reserve")
+            yt_free_uk = db.upsert_youtube_channel("https://www.youtube.com/@FreeUK", name="Free UK", country_code="UK", pool_status="reserve")
+            db.add_tiktok_account(phone_note="US-01", gpm_note="US-01", gpm_id="gpm-us-01", youtube_channel_id=yt_used)
+
+            with mock.patch("ui.dialog_youtube_editor.db_manager", db):
+                dlg = YouTubeChannelEditorDialog(reserve=False, default_country="US")
+                dlg.note.setText("US-02")
+                self.assertTrue(dlg.auto_pick_unused_reserve())
+                self.assertEqual(dlg.selected_reserve_id, yt_free_us)
+                self.assertEqual(dlg.url.text().strip(), "https://www.youtube.com/@FreeUS")
+                self.assertTrue(dlg.auto_pick_unused_reserve())
+                self.assertEqual(dlg.selected_reserve_id, yt_free_us)
+                dlg.note.setText("FR-02")
+                with mock.patch("ui.dialog_youtube_editor.QMessageBox.information") as info:
+                    self.assertFalse(dlg.auto_pick_unused_reserve())
+                    self.assertIn("[FR]", info.call_args.args[2])
+                self.assertIsNone(dlg.selected_reserve_id)
+                self.assertEqual(dlg.url.text(), "")
+                dlg.note.setText("UK-02")
+                self.assertTrue(dlg.auto_pick_unused_reserve())
+                self.assertEqual(dlg.selected_reserve_id, yt_free_uk)
+                self.assertNotEqual(dlg.selected_reserve_id, yt_used)
+                dlg.close()
+                dlg.deleteLater()
+                _app.processEvents()
+
+    def test_10_skip_render_when_ready_folder_exists(self):
+        import json
+        from core.pipeline_runner import find_ready_unuploaded_folder_for_note
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_root = Path(tmp) / "outputs"
+            job_dir = out_root / "US-502-3" / "db2Edys00vI"
+            job_dir.mkdir(parents=True)
+            (job_dir / "render_state.json").write_text(
+                json.dumps({"status": "finished", "completed_count": 6, "target_count": 6}),
+                encoding="utf-8",
+            )
+            (job_dir / "Part 1.mp4").write_bytes(b"mp4-content")
+            found = find_ready_unuploaded_folder_for_note(out_root, "US-502-3")
+            self.assertEqual(found, job_dir)
+            # Once uploaded.txt exists, should return None so new render is allowed
+            (job_dir / "uploaded.txt").write_text("ok", encoding="utf-8")
+            self.assertIsNone(find_ready_unuploaded_folder_for_note(out_root, "US-502-3"))
+
+    def test_11_tab_render_preserves_single_selection_on_reload(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from ui.tab_render import TabRender
+
+        _app = QApplication.instance() or QApplication([])
+        tab = TabRender()
+        if tab.tbl_accs.rowCount() >= 2:
+            tab._unselect_all()
+            tab.tbl_accs.item(0, 0).setCheckState(Qt.Checked)
+            checked_before = [
+                tab.tbl_accs.item(r, 0).data(Qt.UserRole)["id"]
+                for r in range(tab.tbl_accs.rowCount())
+                if tab.tbl_accs.item(r, 0).checkState() == Qt.Checked
+            ]
+            tab.reload_accounts()
+            checked_after = [
+                tab.tbl_accs.item(r, 0).data(Qt.UserRole)["id"]
+                for r in range(tab.tbl_accs.rowCount())
+                if tab.tbl_accs.item(r, 0).checkState() == Qt.Checked
+            ]
+            self.assertEqual(checked_before, checked_after)
+        tab.close()
+        tab.deleteLater()
+        _app.processEvents()
+
+    def test_12_harvester_skips_overlong_videos(self):
+        from core.yt_harvester import is_excluded_youtube_entry
+
+        excl_80m, reason = is_excluded_youtube_entry({"duration": 4991, "title": "83 min video"}, max_duration_sec=40 * 60)
+        self.assertTrue(excl_80m)
+        self.assertIn("quá dài", reason)
+        excl_25m, _ = is_excluded_youtube_entry({"duration": 1500, "title": "25 min video"}, max_duration_sec=40 * 60)
+        self.assertFalse(excl_25m)
+
+    def test_13_table_header_sorting_numeric_and_natural(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from ui.table_delegates import SortableTableItem, natural_sort_key
+        from ui.tab_accounts import TabAccounts
+        from ui.tab_youtube_sources import TabYouTubeSources
+
+        self.assertLess(natural_sort_key("US-500-2"), natural_sort_key("US-500-10"))
+        self.assertLess(SortableTableItem("950", sort_key=950), SortableTableItem("1.2K", sort_key=1200))
+
+        _app = QApplication.instance() or QApplication([])
+        t_acc = TabAccounts()
+        self.assertTrue(t_acc.tbl_op.isSortingEnabled())
+        self.assertTrue(t_acc.tbl_bk.isSortingEnabled())
+        t_acc.tbl_op.sortItems(8, Qt.DescendingOrder)  # Sort by View 7D desc
+        t_acc.close()
+        t_acc.deleteLater()
+
+        t_yt = TabYouTubeSources()
+        self.assertTrue(t_yt.tbl_channels.isSortingEnabled())
+        self.assertTrue(t_yt.tbl_history.isSortingEnabled())
+        t_yt.tbl_channels.sortItems(2, Qt.AscendingOrder)  # Sort by Tên Kênh YouTube
+        t_yt.close()
+        t_yt.deleteLater()
+        _app.processEvents()
+
+    def test_14_second_instance_lock_protects_rendering_jobs(self):
+        from data.db_manager import DatabaseManager
+
+        with tempfile.TemporaryDirectory(prefix="autott_lock_") as tmp:
+            db_file = Path(tmp) / "test.db"
+            raw_vid = Path(tmp) / "raw.mp4"
+            raw_vid.write_bytes(b"fake-video")
+
+            db1 = DatabaseManager(db_file)
+            try:
+                self.assertTrue(db1._owns_db_lock)
+                ch_id = db1.upsert_youtube_channel("Test Lock", "https://youtube.com/@locktest", country_code="US")
+                acc_id = db1.add_tiktok_account("US-900-1", "gpm-lock-1", ch_id, gpm_note="US-900-1")
+                jid = db1.reserve_video_job(acc_id, "US-900-1", ch_id, {"video_id": "lockVid0001", "title_original": "Lock Test"})
+                self.assertIsNotNone(jid)
+                db1.update_video_job_state(jid, "RENDERING", raw_path=str(raw_vid))
+
+                # Mở phiên thứ 2 cùng trỏ vào test.db -> KHÔNG được khóa quyền sở hữu và KHÔNG xóa job/file
+                db2 = DatabaseManager(db_file)
+                self.assertFalse(db2._owns_db_lock)
+                self.assertEqual(db2.recover_orphan_jobs(), 0)
+                self.assertTrue(raw_vid.is_file())
+                jobs = db1.get_recent_video_jobs(limit=10)
+                self.assertTrue(any(int(j["id"]) == jid and j["state"] == "RENDERING" for j in jobs))
+            finally:
+                db1.release_owner_lock()
+
+    def test_15_mark_job_completed_strict_verification(self):
+        import json as _json
+        from data.db_manager import DatabaseManager
+
+        with tempfile.TemporaryDirectory(prefix="autott_strict_done_") as tmp:
+            db_file = Path(tmp) / "test.db"
+            db = DatabaseManager(db_file)
+            try:
+                ch_id = db.upsert_youtube_channel("Test Strict", "https://youtube.com/@stricttest", country_code="US")
+                acc1 = db.add_tiktok_account("US-901-1", "gpm-s1", ch_id, gpm_note="US-901-1")
+                acc2 = db.add_tiktok_account("US-901-2", "gpm-s2", ch_id, gpm_note="US-901-2")
+                f1 = Path(tmp) / "outputs" / "US-901-1" / "vidA"
+                f2 = Path(tmp) / "outputs" / "US-901-2" / "vidB"
+                f1.mkdir(parents=True)
+                f2.mkdir(parents=True)
+
+                j1 = db.reserve_video_job(acc1, "US-901-1", ch_id, {"video_id": "vidA", "title_original": "A"})
+                j2 = db.reserve_video_job(acc2, "US-901-2", ch_id, {"video_id": "vidB", "title_original": "B"})
+                db.update_video_job_state(j1, "READY", output_folder=str(f1))
+                db.update_video_job_state(j2, "READY", output_folder=str(f2))
+
+                # Manifest giả ở f2 trỏ nhầm sang job_id = j1 của acc1 -> phải từ chối & KHÔNG đánh dấu j1 COMPLETED
+                (f2 / "manifest.json").write_text(_json.dumps({"job_id": j1, "video_id": "vidA"}), encoding="utf-8")
+                res_bad = db.mark_job_completed_by_folder(str(f2), "US-901-2")
+                # f2 vẫn khớp được chính j2 qua fallback folder_norm, nhưng j1 tuyệt đối phải còn nguyên READY!
+                self.assertTrue(res_bad)
+                jobs = {int(j["id"]): j["state"] for j in db.get_recent_video_jobs(limit=10)}
+                self.assertEqual(jobs[j1], "READY")
+                self.assertEqual(jobs[j2], "COMPLETED")
+
+                # Thư mục lạ không khớp job nào trong DB -> phải trả False
+                f_unknown = Path(tmp) / "outputs" / "US-999-9" / "unknownVid"
+                f_unknown.mkdir(parents=True)
+                self.assertFalse(db.mark_job_completed_by_folder(str(f_unknown), "US-999-9"))
+            finally:
+                db.release_owner_lock()
+
+    def test_16_backpressure_scoped_and_requires_real_mp4(self):
+        import json as _json
+        from core.pipeline_runner import count_ready_unuploaded_folders, find_ready_unuploaded_folder_for_note
+
+        with tempfile.TemporaryDirectory(prefix="autott_bp_") as tmp:
+            root = Path(tmp)
+            # 1. Thư mục chỉ có render_state=finished nhưng 0 file MP4 -> KHÔNG được tính là READY
+            empty_dir = root / "US-800-1" / "vidEmpty"
+            empty_dir.mkdir(parents=True)
+            (empty_dir / "render_state.json").write_text(_json.dumps({"status": "finished"}), encoding="utf-8")
+            self.assertIsNone(find_ready_unuploaded_folder_for_note(root, "US-800-1"))
+            self.assertEqual(count_ready_unuploaded_folders(root), 0)
+
+            # 2. Tạo 4 thư mục READY thật thuộc nick khác (US-801..804)
+            for i in range(1, 5):
+                d = root / f"US-80{i}-1" / f"vid{i}"
+                d.mkdir(parents=True)
+                (d / "render_state.json").write_text(_json.dumps({"status": "finished"}), encoding="utf-8")
+                (d / "Part 1.mp4").write_bytes(b"mp4-bytes")
+
+            self.assertEqual(count_ready_unuploaded_folders(root), 4)
+            # Khi chạy riêng nick US-800-1, hàng đợi theo scope của đợt chạy phải bằng 0 (không deadlock)
+            self.assertEqual(count_ready_unuploaded_folders(root, allowed_notes={"US-800-1"}), 0)
+            self.assertEqual(count_ready_unuploaded_folders(root, allowed_notes={"US-801-1", "US-802-1"}), 2)
+
+    def test_17_two_strike_exclusion_survives_cache_rescan(self):
+        from data.db_manager import DatabaseManager
+
+        with tempfile.TemporaryDirectory(prefix="autott_2strike_") as tmp:
+            db_file = Path(tmp) / "test.db"
+            db = DatabaseManager(db_file)
+            try:
+                ch_id = db.upsert_youtube_channel("Test 2Strike", "https://youtube.com/@2strike", country_code="US")
+                db.cache_youtube_videos(ch_id, [{
+                    "video_id": "badVid00001",
+                    "title_original": "Broken Video",
+                    "duration": 600,
+                    "is_short": 0,
+                    "is_excluded": 0,
+                    "exclude_reason": "",
+                    "position_idx": 0,
+                }])
+                # Giả lập 2 lần lỗi -> tự động loại
+                acc_id = db.add_tiktok_account("US-902-1", "gpm-2s", ch_id, gpm_note="US-902-1")
+                for idx_err in range(1, 3):
+                    jid = db.reserve_video_job(acc_id, "US-902-1", ch_id, {"video_id": "badVid00001", "title_original": "Broken"})
+                    db.record_video_job_failure(jid, "badVid00001", f"ffmpeg error {idx_err}")
+                self.assertEqual(len(db.get_cached_youtube_videos(ch_id)), 0)
+
+                # Quét lại cache từ YouTube với is_excluded=0 -> video lỗi vẫn phải giữ nguyên is_excluded=1!
+                db.cache_youtube_videos(ch_id, [{
+                    "video_id": "badVid00001",
+                    "title_original": "Broken Video",
+                    "duration": 600,
+                    "is_short": 0,
+                    "is_excluded": 0,
+                    "exclude_reason": "",
+                    "position_idx": 0,
+                }])
+                self.assertEqual(len(db.get_cached_youtube_videos(ch_id)), 0)
+            finally:
+                db.release_owner_lock()
+
+    def test_18_tab_render_and_upload_share_config_and_allow_zero_days(self):
+        from PySide6.QtWidgets import QApplication
+        from config.settings import UPLOAD_CFG_FILE
+        import ui.tab_render as tr_mod
+        import ui.tab_upload as tu_mod
+
+        self.assertEqual(tr_mod.UPLOAD_CFG_FILE, UPLOAD_CFG_FILE)
+        self.assertEqual(tu_mod.UPLOAD_CFG_FILE, UPLOAD_CFG_FILE)
+
+        _app = QApplication.instance() or QApplication([])
+        tab = tr_mod.TabRender()
+        self.assertEqual(tab.spin_up_days.minimum(), 0)
+        tab.spin_up_days.setValue(0)
+        self.assertEqual(tab.spin_up_days.value(), 0)
+        tab.close()
+        tab.deleteLater()
+        _app.processEvents()
+
+    def test_19_timezone_schedule_preserves_yesterday_date(self):
+        from datetime import datetime, timedelta
+        from core.uploader.tiktok_studio import calculate_luxury_schedule, normalize_tiktok_date
+
+        today = datetime.now().date()
+        yesterday = today - timedelta(days=1)
+        y_str = yesterday.strftime("%Y-%m-%d")
+        t_str = today.strftime("%Y-%m-%d")
+
+        self.assertEqual(normalize_tiktok_date(y_str), y_str)
+        sch = calculate_luxury_schedule(
+            y_str, "09:20", 6, "US-501-1", "outputs/test",
+            log_func=lambda _m: None, schedule_days=2,
+        )
+        self.assertEqual(sch[3]["date"], t_str)
+
+    def test_20_bulk_add_youtube_channels_skips_duplicates(self):
+        from PySide6.QtWidgets import QApplication
+        from data.db_manager import DatabaseManager
+        from ui.dialog_youtube_editor import (
+            YouTubeChannelEditorDialog,
+            bulk_import_youtube_channels,
+            parse_bulk_youtube_lines,
+        )
+
+        raw_text = "\n".join([
+            "https://www.youtube.com/@ChannelAlpha",
+            "",
+            "# comment line",
+            "https://www.youtube.com/@ChannelAlpha/",
+            "https://www.youtube.com/@ChannelBeta",
+            "https://www.youtube.com/channel/UCBetaCanonical0001",
+            "https://www.youtube.com/@ChannelGamma",
+        ])
+        lines = parse_bulk_youtube_lines(raw_text)
+        # Raw dedupe removes duplicate @ChannelAlpha/ and comments/blank lines -> 4 lines
+        self.assertEqual(len(lines), 4)
+
+        fake_probe_map = {
+            "https://www.youtube.com/@ChannelAlpha": {
+                "name": "Channel Alpha",
+                "channel_id": "UCAlphaCanonical001",
+                "channel_url": "https://www.youtube.com/@ChannelAlpha",
+                "avatar_url": "",
+            },
+            "https://www.youtube.com/@ChannelBeta": {
+                "name": "Channel Beta",
+                "channel_id": "UCBetaCanonical0001",
+                "channel_url": "https://www.youtube.com/@ChannelBeta",
+                "avatar_url": "",
+            },
+            "https://www.youtube.com/channel/UCBetaCanonical0001": {
+                "name": "Channel Beta",
+                "channel_id": "UCBetaCanonical0001",
+                "channel_url": "https://www.youtube.com/@ChannelBeta",
+                "avatar_url": "",
+            },
+            "https://www.youtube.com/@ChannelGamma": {
+                "name": "Channel Gamma",
+                "channel_id": "UCGammaCanonical001",
+                "channel_url": "https://www.youtube.com/@ChannelGamma",
+                "avatar_url": "",
+            },
+        }
+
+        with tempfile.TemporaryDirectory(prefix="autott_bulk_yt_") as tmp:
+            db = DatabaseManager(Path(tmp) / "test.db")
+            try:
+                # Pre-insert ChannelGamma so it must be skipped as existing duplicate
+                db.upsert_youtube_channel(
+                    channel_url="https://www.youtube.com/@ChannelGamma",
+                    name="Channel Gamma",
+                    channel_id="UCGammaCanonical001",
+                    country_code="US",
+                    pool_status="reserve",
+                )
+
+                res = bulk_import_youtube_channels(
+                    raw_lines=lines,
+                    country_code="US",
+                    default_hashtags="#test",
+                    db=db,
+                    probe_fn=lambda u: fake_probe_map[u],
+                )
+                # Alpha + Beta added (2); UCBetaCanonical0001 (same UC as Beta) + Gamma (already in DB) skipped (2)
+                self.assertEqual(res["added"], 2)
+                self.assertEqual(res["skipped"], 2)
+                self.assertEqual(res["failed"], 0)
+                self.assertEqual(len(db.list_youtube_channels()), 3)
+            finally:
+                db.release_owner_lock()
+
+        _app = QApplication.instance() or QApplication([])
+        dlg = YouTubeChannelEditorDialog(reserve=True, default_country="US")
+        self.assertTrue(hasattr(dlg, "btn_mode_bulk"))
+        dlg._set_bulk_mode(True)
+        self.assertTrue(dlg._bulk_mode)
+        self.assertEqual(dlg.btn_save.text(), "💾 Thêm Hàng Loạt")
+        dlg.close()
+        dlg.deleteLater()
+        _app.processEvents()
+
+    def test_21_view_30d_studio_parser_and_fast_sync_preserves_studio_views(self):
+        from core.tiktok_metrics import TikTokMetricsCollector
+
+        collector = TikTokMetricsCollector()
+        sample_payload = {"pv_history": daily_video_views(19), "vv_history": daily_video_views(2580)}
+        self.assertEqual(collector.parse_studio_insights({"ok": True, "data": sample_payload})[0], 2580)
+
+        # 2. Kiểm tra nhãn cột bảng Nick TikTok và Upload đã đổi sang View 30D
+        from ui.models.upload_model import UploadQueueTableModel
+        self.assertIn("View 30D", UploadQueueTableModel.HEADERS)
+        self.assertNotIn("View 7D", UploadQueueTableModel.HEADERS)
+
+
+    def test_22_upload_scans_before_quit_and_preserves_missing_views(self):
+        from unittest.mock import Mock, patch
+        from core.tiktok_metrics import tiktok_metrics_collector
+        from core.uploader import cookie_metrics, tiktok_studio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            database = DatabaseManager(Path(tmp) / "metrics.db")
+            account_id = database.add_tiktok_account("US-01", "test-id", gpm_note="US-01", views_7d=999)
+            for value, expected in [(1234, 1234), (None, 1234), (0, 0)]:
+                with (
+                    self.subTest(value=value),
+                    patch.object(cookie_metrics, "db_manager", database),
+                    patch.object(cookie_metrics, "extract_tiktok_url_from_driver", return_value=""),
+                    patch.object(cookie_metrics.time, "sleep"),
+                    patch.object(tiktok_metrics_collector, "extract_cookies", return_value=("", True)),
+                    patch.object(tiktok_metrics_collector, "_select_studio_30d_dropdown", return_value=False),
+                ):
+                    driver = Mock(current_url="https://www.tiktok.com/tiktokstudio", page_source="")
+                    driver.find_elements.return_value = []
+                    driver.find_element.return_value.text = "Last 7 days\nVideo views\n555"
+                    payload = {"follower_num": {"value": 45}}
+                    if value is not None:
+                        payload["vv_history"] = daily_video_views(value)
+                    driver.execute_async_script.return_value = {"ok": True, "data": payload}
+                    logs = []
+                    self.assertTrue(tiktok_studio._finish_successful_upload("US-01", driver, logs.append))
+                    driver.quit.assert_called_once()
+                    calls = [call[0] for call in driver.method_calls]
+                    self.assertLess(calls.index("execute_async_script"), calls.index("quit"))
+                    self.assertEqual(database.get_tiktok_account(account_id)["views_7d"], expected)
+                    self.assertIn("giữ nguyên số cũ" if value is None else f"View 30D: {value:,}", logs[-1])
+
+    def test_23_upload_success_survives_scan_failure(self):
+        from unittest.mock import Mock, patch
+        from core.uploader import cookie_metrics, tiktok_studio
+
+        driver = Mock()
+        logs = []
+        with patch.object(cookie_metrics, "auto_check_studio_metrics_after_upload", side_effect=RuntimeError("offline")):
+            self.assertTrue(tiktok_studio._finish_successful_upload("US-01", driver, logs.append))
+        driver.quit.assert_called_once()
+        self.assertIn("offline", logs[-1])
+
+
+    def test_24_studio_requires_period_and_value_for_dom_views(self):
+        from unittest.mock import Mock, patch
+        from core.tiktok_metrics import TikTokMetricsCollector
+
+        collector = TikTokMetricsCollector()
+        driver = Mock(current_url="https://www.tiktok.com/tiktokstudio/analytics", page_source="")
+        driver.find_elements.return_value = []
+        driver.execute_async_script.return_value = {"ok": False}
+        with patch.object(collector, "extract_cookies", return_value=("", True)), patch("time.sleep"):
+            for selected, raw, expected in [
+                (False, "555", None), (True, "--", None), (True, "1,234", 1234),
+                (True, "1.2K", None), (True, "0", 0), (True, "12,3", None),
+                (True, "555\nVideo views\n123", None),
+            ]:
+                with self.subTest(selected=selected, raw=raw):
+                    driver.execute_script.return_value = selected
+                    driver.find_element.return_value.text = f"Video views\n{raw}"
+                    metrics = collector.scrape_metrics_from_driver(driver)
+                    self.assertEqual(metrics["views_30d_verified"], expected is not None)
+                    self.assertEqual(metrics["views_30d"], expected or 0)
+
+
+    def test_25_background_views_update_queue_once_without_navigation(self):
+        from unittest.mock import Mock, patch
+        from core.uploader import cookie_metrics, tiktok_studio
+        from ui import tab_upload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            database = DatabaseManager(Path(tmp) / "queue.db")
+            database.add_tiktok_account("US-01", "test-id", gpm_note="US-01", views_7d=999)
+            row = {"name": "US-01", "in_progress": True, "views_7d": 999}
+            tab = Mock(all_folders=[row], current_page=0, page_size=10)
+            driver = Mock()
+            driver.execute_script.side_effect = [None, None, {"ok": True, "data": {
+                "vv_history": daily_video_views(0), "follower_num": {"value": 78},
+            }}]
+            with (
+                patch.object(cookie_metrics, "db_manager", database),
+                patch.object(tab_upload, "db_manager", database),
+                patch.object(cookie_metrics, "auto_check_studio_metrics_after_upload") as fallback,
+                patch.object(cookie_metrics.time, "monotonic", side_effect=[1, 1, 2, 2]),
+            ):
+                scan = cookie_metrics.UploadInsights("US-01", Mock(), lambda note: tab_upload.TabUpload._refresh_upload_metrics(tab, note))
+                scan.start(driver)
+                scan.poll(driver)
+                self.assertEqual(row["views_7d"], 999)
+                scan.poll(driver)
+                self.assertEqual(row["views_7d"], 0)
+                self.assertEqual(row["followers"], 78)
+                tab.queue_model.notify_row_changed.assert_called_once_with(0)
+                driver.quit.assert_not_called()
+                scan.start(driver)
+                scan.poll(driver)
+                self.assertEqual(driver.execute_script.call_count, 3)
+                tiktok_studio._finish_successful_upload("US-01", driver, Mock(), scan)
+                fallback.assert_not_called()
+                driver.get.assert_not_called()
+                driver.quit.assert_called_once()
+
+    def test_26_background_failure_defers_fallback_until_upload_finishes(self):
+        from unittest.mock import Mock, patch
+        from core.uploader import cookie_metrics, tiktok_studio
+
+        driver = Mock()
+        driver.execute_script.side_effect = [None, {"ok": False, "status": 503}]
+        log = Mock()
+        with patch.object(cookie_metrics, "auto_check_studio_metrics_after_upload") as fallback:
+            scan = cookie_metrics.UploadInsights("US-01", log)
+            scan.start(driver)
+            scan.poll(driver)
+            fallback.assert_not_called()
+            self.assertTrue(tiktok_studio._finish_successful_upload("US-01", driver, log, scan))
+            fallback.assert_called_once_with("US-01", driver, log_func=log)
+
+
+    def test_27_reject_ambiguous_partial_and_stale_views(self):
+        from core.tiktok_metrics import TikTokMetricsCollector
+
+        collector = TikTokMetricsCollector()
+        history = daily_video_views(19)
+        invalid = [
+            {"pv_history": history}, {"pv_history": [{"value": 19}]},
+            {"video_views": {"value": 2580}}, {"vv_history": history[:7]},
+            {"vv_history": history[:28]}, {"vv_history": history + history[:1]},
+            {"vv_history": [history[0]] * 30}, {"vv_history": [19] * 30},
+            {"vv_history": history[1:] + [{"date": (date.today() - timedelta(days=31)).isoformat(), "value": 2}]},
+            {"vv_history": history, "status_code": 1},
+        ]
+        for bad in [None, True, -1, 1.5, "--", "1.2K", "", "NaN"]:
+            invalid.append({"vv_history": history[:-1] + [dict(history[-1], value=bad)]})
+        for index, payload in enumerate(invalid):
+            with self.subTest(index=index):
+                self.assertIsNone(collector.parse_studio_insights({"ok": True, "data": payload})[0])
+
+    def test_28_unverified_scan_preserves_account_and_uses_fallback(self):
+        from unittest.mock import Mock, patch
+        from core.uploader import cookie_metrics
+
+        with tempfile.TemporaryDirectory() as tmp:
+            database = DatabaseManager(Path(tmp) / "views.db")
+            account_id = database.add_tiktok_account("US-01", "test-id", gpm_note="US-01", views_7d=2580)
+            driver = Mock()
+            driver.execute_script.side_effect = [None, {"ok": True, "data": {"pv_history": [{"value": 19}]}}]
+            notify = Mock()
+            with patch.object(cookie_metrics, "db_manager", database):
+                scan = cookie_metrics.UploadInsights("US-01", Mock(), notify)
+                scan.start(driver)
+                scan.poll(driver)
+                self.assertEqual(database.get_tiktok_account(account_id)["views_7d"], 2580)
+                self.assertFalse(scan.saved)
+                notify.assert_not_called()
+
+
+    def test_29_unverified_history_and_fast_sync_in_queue(self):
+        from unittest.mock import patch
+        from core import tiktok_metrics
+        from ui.models.upload_model import UploadQueueTableModel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            database = DatabaseManager(Path(tmp) / "legacy.db")
+            account_id = database.add_tiktok_account("US-01", "test-id", tiktok_url="https://www.tiktok.com/@sample", views_7d=19)
+            model = UploadQueueTableModel()
+            model.set_items([database.get_tiktok_account(account_id)])
+            self.assertEqual(model.index(0, 5).data(), "?")
+            database.update_account_metrics(account_id, views_30d=0)
+            account = database.get_tiktok_account(account_id)
+            self.assertTrue(account["views_30d_checked_at"])
+            self.assertEqual(account["views_7d_delta"], 0)
+            with (
+                patch.object(tiktok_metrics, "db_manager", database),
+                patch.object(tiktok_metrics, "fetch_tiktok_stats", return_value={"follower_count": 30, "views_7d": 999}),
+            ):
+                result = tiktok_metrics.TikTokMetricsCollector().sync_account(account_id, "test-id")
+                self.assertTrue(result["success"], result)
+            refreshed = database.get_tiktok_account(account_id)
+            self.assertEqual(refreshed["views_30d_checked_at"], account["views_30d_checked_at"])
+            model.set_items([refreshed])
+            self.assertEqual(model.index(0, 5).data(), "0")
+
+    def test_30_video_history_crosses_month_and_year(self):
+        from core.tiktok_metrics import TikTokMetricsCollector
+
+        today = date(2027, 1, 10)
+        history = [{"date": (today - timedelta(days=offset)).isoformat(), "count": str(offset)} for offset in range(30, 0, -1)]
+        result = {"ok": True, "today": today.isoformat(), "data": {"vv_history": history}}
+        collector = TikTokMetricsCollector()
+        self.assertEqual(collector.parse_studio_insights(result)[0], 465)
+        result["today"] = "2027-01-11"
+        self.assertIsNone(collector.parse_studio_insights(result)[0])
+
+
+    def test_31_reserve_country_dropdown_tracks_vpn_codes(self):
+        from unittest.mock import patch
+        from PySide6.QtWidgets import QApplication, QComboBox, QDialog
+        from ui import dialog_youtube_editor as editor
+
+        app = QApplication.instance() or QApplication([])
+        countries = {"US": ["us-one"], "FR": ["fr-one", "fr-two"]}
+        with (
+            patch.object(editor, "load_country_map", return_value=countries),
+            patch.object(editor.YouTubeChannelEditorDialog, "_LAST_RESERVE_COUNTRY", "FR"),
+            patch.object(editor, "ManageCountriesDialog") as manager,
+        ):
+            dialog = editor.YouTubeChannelEditorDialog(reserve=True)
+            combo = dialog.country
+            self.assertIsInstance(combo, QComboBox)
+            self.assertFalse(combo.isEditable())
+            self.assertEqual([combo.itemData(index) for index in range(combo.count())], ["FR", "US"])
+            self.assertEqual(dialog._current_active_country(), "FR")
+            countries["JP"] = ["jp-one"]
+            manager.return_value.exec.return_value = QDialog.Rejected
+            manager.return_value.last_added_code = "JP"
+            manager.return_value.get_selected_code.return_value = "JP"
+            dialog.open_country_vpn_config()
+            self.assertEqual(combo.currentData(), "JP")
+            dialog._set_bulk_mode(True)
+            with patch.object(dialog, "_start_bulk_save") as save:
+                dialog.on_save_clicked()
+                save.assert_called_once_with("JP", "")
+                del countries["JP"]
+                with patch.object(editor.QMessageBox, "warning") as warning:
+                    dialog.on_save_clicked()
+                    warning.assert_called_once()
+                self.assertEqual(combo.currentIndex(), -1)
+                save.assert_called_once()
+            dialog.close()
+            dialog.deleteLater()
+            app.processEvents()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

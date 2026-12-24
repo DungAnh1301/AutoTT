@@ -1,0 +1,26 @@
+# DANH SACH QUOC GIA & VPN LOCATIONS (Tu dong dong bo hai chieu voi Database)
+AU:australia-perth,australia-adelaide,australia-melbourne,australia-sydney,australia-sydney-2,australia-brisbane,australia-woolloomooloo
+BD:bangladesh
+BL:poland
+BR:brazil-2,brazil
+CA:canada-vancouver,canada-toronto-2,canada-montreal,canada-toronto
+DE:germany-frankfurt-3,germany-berlin,germany-frankfurt-1,germany-nuremberg
+ES:spain-barcelona,spain-valencia,spain-madrid,spain-barcelona-2
+FR:france-strasbourg,france-paris-2,france-marseille,france-paris-1,france-alsace
+HK:hong-kong-1,hong-kong-2
+ID:indonesia
+IR:pakistan
+IT:italy-cosenza,italy-milan,italy-naples
+JP:japan-tokyo,japan-osaka,japan-shibuya,japan-yokohama
+MX:mexico
+NL:netherlands-amsterdam,netherlands-rotterdam,netherlands-the-hague
+PK:pakistan,united-arab-emirates,saudi-arabia
+RU:belarus,kazakhstan
+SA:saudi-arabia
+SG:singapore-cbd,singapore-jurong,singapore-marina-bay
+TL:thailand
+UK:uk-docklands,uk-tottenham,uk-midlands,uk-east-london,uk-london,uk-manchester,uk-wembley
+US:usa-san-francisco,usa-los-angeles-3,usa-boise,usa-los-angeles-2,usa-anchorage,usa-honolulu,usa-los-angeles-1,usa-portland-oregon,usa-las-vegas,usa-billings,usa-cheyenne,usa-seattle,usa-wichita,usa-salt-lake-city,usa-jackson,usa-oklahoma-city,usa-little-rock,usa-houston,usa-new-orleans,usa-dallas,usa-atlanta,usa-denver,usa-albuquerque,usa-lincoln-park,usa-baltimore,usa-chicago,usa-new-jersey-2,usa-louisville,usa-manchester,usa-virginia-beach,usa-bridgeport,usa-indianapolis,usa-detroit,usa-st.-louis,usa-charlotte,usa-wilmington,usa-des-moines,usa-minneapolis,usa-fargo,usa-columbus,usa-providence,usa-sioux-falls,usa-tampa-1,usa-burlington,usa-charleston-west-virginia,usa-new-jersey-3,usa-portland-maine,usa-philadelphia,usa-milwaukee,usa-omaha,usa-miami-2,usa-birmingham,usa-nashville,usa-brooklyn,usa-charleston-south-carolina,usa-miami,usa-washington-dc,usa-new-york,usa-boston,usa-new-jersey-1,usa-phoenix,usa-santa-monica,usa-los-angeles-5
+VN:vietnam
+IS:israel
+PH:philippines
