@@ -8,7 +8,6 @@ Master Window for AutoTT (`ui/main_window.py`) — v1.2 Compact Top-Bar Studio E
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 import threading
@@ -32,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config.settings import APP_NAME, APP_VERSION, BASE_DIR, TEMP_DIR, load_app_settings
+from config.settings import APP_NAME, APP_VERSION, BASE_DIR, TEMP_DIR, load_app_settings, load_upload_config
 from core.gpm_service import gpm_service
 from core.gpu_checker import detect_hardware_encoder
 from core.updater import (
@@ -154,19 +153,9 @@ class MainWindow(QMainWindow):
             from core.uploader import gpm_runtime as v32_gpm
             from core.uploader import vpn_engine as v32_vpn
 
-            follow_ok = True
-            hide_d2 = True
-            from config.settings import UPLOAD_CFG_FILE
-            cfg_f = UPLOAD_CFG_FILE
-            if cfg_f.is_file():
-                try:
-                    ucfg = json.loads(cfg_f.read_text(encoding="utf-8"))
-                    follow_ok = bool(ucfg.get("follow_gui", True))
-                    hide_d2 = bool(ucfg.get("hide_desktop2", True))
-                except Exception:
-                    pass
-            v32_gpm.set_tool_main_window(self, enable_follow=follow_ok)
-            v32_gpm.set_hide_desktop2(hide_d2)
+            upload_cfg = load_upload_config()
+            v32_gpm.set_tool_main_window(self, enable_follow=bool(upload_cfg["follow_gui"]))
+            v32_gpm.set_hide_desktop2(bool(upload_cfg["hide_desktop2"]))
             if v32_vpn.is_running_as_admin() or v32_vpn.has_full_vpn_optimization():
                 threading.Thread(target=v32_vpn.ensure_gpm_vpn_only_on_startup, daemon=True).start()
             if "unittest" not in sys.modules:
@@ -219,7 +208,26 @@ class MainWindow(QMainWindow):
         th.start()
         th.join(max(1.0, float(timeout_sec)))
 
+    def _flush_job_settings(self, *, closing: bool = False, before_update: bool = False) -> bool:
+        render = self._tab_instances.get(2)
+        upload = self._tab_instances.get(3)
+        render_ok = render is None or render.flush_settings(force=before_update)
+        upload_ok = upload is None or upload.save_settings()
+        if render_ok and upload_ok:
+            return True
+        message = "Không lưu được cấu hình đăng hoặc render. Kiểm tra tệp cấu hình và quyền ghi thư mục data."
+        if not closing:
+            QMessageBox.warning(self, "Chưa lưu cấu hình", message)
+            return False
+        return QMessageBox.question(
+            self, "Chưa lưu cấu hình", message + "\nVẫn thoát và bỏ thay đổi chưa lưu?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) == QMessageBox.Yes
+
     def closeEvent(self, event):
+        if not self._flush_job_settings(closing=True):
+            event.ignore()
+            return
         if hasattr(self, "status_timer") and self.status_timer.isActive():
             self.status_timer.stop()
         if hasattr(self, "update_timer") and self.update_timer.isActive():
@@ -252,7 +260,7 @@ class MainWindow(QMainWindow):
                 self._safe_wait_or_detach_thread(rw, 2500)
         up_inst = self._tab_instances.get(3)
         if up_inst is not None:
-            if getattr(up_inst, "is_running_batch", False) or getattr(up_inst, "workers", None):
+            if getattr(up_inst, "is_running_batch", False) or getattr(up_inst, "workers", None) or getattr(up_inst, "session_busy", False):
                 try:
                     up_inst.stop_upload()
                 except Exception:
@@ -417,7 +425,8 @@ class MainWindow(QMainWindow):
                 return True
         up_inst = self._tab_instances.get(3)
         if up_inst is not None:
-            if getattr(up_inst, "is_running_batch", False):
+            if (getattr(up_inst, "is_running_batch", False) or getattr(up_inst, "session_busy", False)
+                    or getattr(up_inst, "cleanup_busy", False)):
                 return True
             if getattr(up_inst, "producer_active", False):
                 return True
@@ -606,6 +615,9 @@ class MainWindow(QMainWindow):
     def _begin_update_restart(self, zip_path, info: dict):
         if getattr(self, "_updating_install", False):
             return
+        if not self._flush_job_settings(before_update=True):
+            self._set_update_button_idle()
+            return
         res = apply_update_and_restart(zip_path)
         if not res.get("success"):
             self._set_update_button_idle()
@@ -672,9 +684,13 @@ class MainWindow(QMainWindow):
             inst.producer_channel_ready_signal.connect(self._on_producer_channel_ready)
             inst.producer_backlog_signal.connect(self._on_producer_backlog)
             inst.producer_finished_signal.connect(self._on_producer_finished)
+            inst.producer_stop_signal.connect(self._stop_session_upload)
             inst.upload_config_changed_signal.connect(self._on_upload_cfg_changed)
         elif index == 3:
             inst.account_uploaded_signal.connect(self._on_account_uploaded)
+            inst.session_changed_signal.connect(self._refresh_render_session)
+            inst.session_stopped_signal.connect(self._stop_session_render)
+            inst.upload_config_changed_signal.connect(self._on_upload_tab_saved)
 
         old_ph = self._tab_placeholders.pop(index, None)
         if old_ph is not None:
@@ -712,6 +728,10 @@ class MainWindow(QMainWindow):
         if 3 in self._tab_instances:
             self._tab_instances[3].load_settings()
 
+    def _on_upload_tab_saved(self):
+        if 2 in self._tab_instances:
+            self._tab_instances[2].load_upload_cfg_to_ui()
+
     def _on_account_uploaded(self, _ma_note: str):
         if 2 in self._tab_instances:
             self._tab_instances[2].reload_accounts()
@@ -728,13 +748,28 @@ class MainWindow(QMainWindow):
         }
         up_tab.set_producer_active(True, allowed_notes=notes, planned_accounts=planned_accounts, lot_label=lot_label)
 
-    def _on_producer_channel_started(self, ma_note: str):
-        up_tab: TabUpload = self._ensure_tab_mounted(3)
-        up_tab.notify_producer_channel_started(ma_note)
+    def _refresh_render_session(self):
+        render = self._tab_instances.get(2)
+        if render is not None:
+            render.reload_accounts()
 
-    def _on_producer_channel_ready(self, ma_note: str):
+    def _stop_session_render(self):
+        render = self._tab_instances.get(2)
+        if render is not None:
+            render.stop_pipeline(stop_upload=False)
+
+    def _stop_session_upload(self):
+        upload = self._tab_instances.get(3)
+        if upload is not None and getattr(upload, "session_busy", False):
+            upload.stop_upload()
+
+    def _on_producer_channel_started(self, ma_note: str, folder: str):
         up_tab: TabUpload = self._ensure_tab_mounted(3)
-        up_tab.notify_producer_channel_ready(ma_note)
+        up_tab.notify_producer_channel_started(ma_note, folder)
+
+    def _on_producer_channel_ready(self, ma_note: str, folder: str):
+        up_tab: TabUpload = self._ensure_tab_mounted(3)
+        up_tab.notify_producer_channel_ready(ma_note, folder)
 
     def _on_producer_backlog(self):
         up_tab: TabUpload = self._ensure_tab_mounted(3)
@@ -793,6 +828,8 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+R"), self).activated.connect(self.restart_app)
 
     def restart_app(self):
+        if not self._flush_job_settings():
+            return
         self._is_reloading = True
         os.environ["AUTOTT_RELOADING"] = "1"
         if getattr(sys, "frozen", False):

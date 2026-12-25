@@ -10,7 +10,9 @@ $distDir = Join-Path $root "release_v12\AutoTT"
 # 0. Sync fresh PyInstaller build from dist\AutoTT -> release_v12\AutoTT
 if (Test-Path $builtDist) {
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-    Copy-Item -Recurse -Force (Join-Path $builtDist "*") $distDir
+    Get-ChildItem -LiteralPath $builtDist -Force |
+        Where-Object { $_.Name -notin @('data', 'config', 'countries.txt', 'downloads', 'outputs', 'temp') } |
+        Copy-Item -Recurse -Force -Destination $distDir
 }
 
 # 1. Remove accidental nested proxy_engine copy if present
@@ -26,7 +28,7 @@ foreach ($sub in @("data", "data\avatars", "data\backups", "downloads", "outputs
 
 # 3. Copy assets & countries.txt (NEVER copy live DB/cookies/settings unless -IncludeLocalData is explicitly passed)
 Copy-Item -Recurse -Force (Join-Path $root "assets\*") (Join-Path $distDir "assets\")
-if (Test-Path (Join-Path $root "countries.txt")) {
+if ((Test-Path (Join-Path $root "countries.txt")) -and -not (Test-Path (Join-Path $distDir "countries.txt"))) {
     Copy-Item -Force (Join-Path $root "countries.txt") (Join-Path $distDir "countries.txt")
 }
 if ($IncludeLocalData) {

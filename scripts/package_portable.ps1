@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v1.4.5",
+    [string]$Version = "v1.4.8",
     [string]$StageRoot = (Join-Path $env:TEMP "AutoTT_portable_stage"),
     [string]$OutZip = "",
     [switch]$SkipBuild,
@@ -32,7 +32,9 @@ try {
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
     Write-Host "[2/5] Copying clean PyInstaller build..."
-    Copy-Item -Recurse -Force (Join-Path $distDir "*") $stage
+    Get-ChildItem -LiteralPath $distDir -Force |
+        Where-Object { $_.Name -notin @('data', 'config', 'countries.txt', 'downloads', 'outputs', 'temp') } |
+        Copy-Item -Recurse -Force -Destination $stage
 
     # Never ship local data / secrets / caches
     $forbidden = @(
@@ -64,7 +66,7 @@ try {
         Copy-Item -Force (Join-Path $root $f) (Join-Path $stage $f)
     }
     Copy-Item -Recurse -Force (Join-Path $root "assets\banners\*") (Join-Path $stage "assets\banners")
-    Copy-Item -Force (Join-Path $root "countries.txt") (Join-Path $stage "countries.txt")
+    Copy-Item -Force (Join-Path $root "countries.txt") (Join-Path $stage "_internal\countries.txt")
     Copy-Item -Force (Join-Path $root "README.md") (Join-Path $stage "README.md")
     Copy-Item -Force (Join-Path $root "PORTABLE_README.txt") (Join-Path $stage "PORTABLE_README.txt")
     if (Test-Path -LiteralPath (Join-Path $root "AutoTT-Migrate-Data.bat")) {

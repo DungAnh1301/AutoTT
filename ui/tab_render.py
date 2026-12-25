@@ -7,10 +7,11 @@ Thiết kế lại theo AI Spec: Bàn làm việc Ngang 3 Cột (Danh sách Kên
 
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -39,7 +40,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config.settings import BASE_DIR, UPLOAD_CFG_FILE, load_app_settings, load_render_config, save_render_config
+from config.settings import (
+    OUTPUTS_DIR, UPLOAD_CFG_FILE, load_app_settings, load_render_config, load_upload_config,
+    save_render_config, save_upload_config,
+)
 from core.video_renderer import COLOR_PRESETS
 from core.pipeline_runner import AutoTTPipelineWorker
 from core.source_service import get_country_flag
@@ -52,14 +56,21 @@ from ui.ui_throttler import LogBatchBuffer
 class TabRender(QWidget):
     producer_started_signal = Signal(list, str)
     producer_backlog_signal = Signal()
-    producer_channel_started_signal = Signal(str)
-    producer_channel_ready_signal = Signal(str)
+    producer_channel_started_signal = Signal(str, str)
+    producer_channel_ready_signal = Signal(str, str)
     producer_finished_signal = Signal()
+    producer_stop_signal = Signal()
     upload_config_changed_signal = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.worker: Optional[AutoTTPipelineWorker] = None
+        self._new_session = False
+        self._selection_key = None
+        self._checked_accounts = {}
+        self._auto_upload_active = False
+        self._session_running = False
+        self._config_errors = set()
         self.cfg = load_render_config()
         self.aspect_str = str(self.cfg.get("aspect") or "9:16 (1080x1920)")
         self.header_bg_hex = str(self.cfg.get("header_bg_color") or "#056ED9")
@@ -78,8 +89,8 @@ class TabRender(QWidget):
         self.video_x_pct = float(self.cfg.get("video_x_pct") or 0.0)
         self.video_y_pct = float(self.cfg.get("video_y_pct") or 0.0)
         self.init_ui()
-        self.refresh_country_selector()
         self.load_cfg_to_ui()
+        self._connect_config_signals()
         self.reload_accounts()
 
     def init_ui(self):
@@ -94,7 +105,7 @@ class TabRender(QWidget):
         # COL 1 (LEFT): COMPACT QUEUE TABLE
         # ==========================================================
         left_w = QWidget()
-        left_w.setMinimumWidth(235)
+        left_w.setMinimumWidth(270)
         lv = QVBoxLayout(left_w)
         lv.setContentsMargins(0, 0, 3, 0)
         lv.setSpacing(4)
@@ -104,9 +115,10 @@ class TabRender(QWidget):
         self.cbo_group_filter = QComboBox()
         self.cbo_cc_filter = self.cbo_group_filter
         self.cbo_group_filter.setMinimumWidth(86)
-        self.cbo_group_filter.setMaximumWidth(115)
-        self.cbo_group_filter.setToolTip("Chọn Nhóm kênh (VD: Nhóm 1, Nhóm 2...)")
-        self.cbo_group_filter.currentIndexChanged.connect(self.reload_accounts)
+        self.cbo_group_filter.setMinimumContentsLength(12)
+        self.cbo_group_filter.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cbo_group_filter.setToolTip("Chia nhóm bằng chuột phải ở tab Nick TikTok. Tên nhóm không phụ thuộc ngày.")
+        self.cbo_group_filter.currentIndexChanged.connect(self._change_group)
         filter_row.addWidget(self.cbo_group_filter)
 
         self.txt_lot_filter = QLineEdit()
@@ -117,15 +129,10 @@ class TabRender(QWidget):
 
         sel_row = QHBoxLayout()
         sel_row.setSpacing(4)
-        btn_all = QPushButton("Chưa up")
-        btn_all.setToolTip("Chọn toàn bộ kênh chưa đăng hôm nay")
-        btn_all.clicked.connect(lambda: self._select_rows(only_not_uploaded=True))
+        btn_all = QPushButton("Chọn tất cả")
+        btn_all.setToolTip("Chọn các nick còn chờ trong phiên, không chọn lại nick đã xong hoặc lỗi")
+        btn_all.clicked.connect(self._select_rows)
         sel_row.addWidget(btn_all, 1)
-
-        btn_all_force = QPushButton("Tất cả")
-        btn_all_force.setToolTip("Chọn tất cả kênh trong danh sách")
-        btn_all_force.clicked.connect(lambda: self._select_rows(only_not_uploaded=False))
-        sel_row.addWidget(btn_all_force, 1)
 
         btn_none = QPushButton("Bỏ chọn")
         btn_none.setToolTip("Bỏ chọn tất cả")
@@ -138,6 +145,22 @@ class TabRender(QWidget):
         btn_ref.clicked.connect(self.reload_accounts)
         sel_row.addWidget(btn_ref)
         lv.addLayout(sel_row)
+
+        self.lbl_session = QLabel()
+        self.lbl_session.setWordWrap(True)
+        self.lbl_session.setStyleSheet("color: #93c5fd; font-weight: 600; font-size: 11px;")
+        lv.addWidget(self.lbl_session)
+        session_row = QHBoxLayout()
+        session_row.setSpacing(3)
+        self.btn_resume = QPushButton("Tiếp tục")
+        self.btn_resume.clicked.connect(lambda: self.resume_session())
+        self.btn_retry = QPushButton("Chạy lại lỗi")
+        self.btn_retry.clicked.connect(lambda: self.resume_session(retry=True))
+        self.btn_new = QPushButton("Tạo phiên mới")
+        self.btn_new.clicked.connect(self.prepare_new_session)
+        for button in (self.btn_resume, self.btn_retry, self.btn_new):
+            session_row.addWidget(button)
+        lv.addLayout(session_row)
 
         self.tbl_accs = QTableWidget(0, 4)
         self.tbl_accs.setHorizontalHeaderLabels(["✓", "Mã", "Nguồn YT", "TT"])
@@ -196,7 +219,7 @@ class TabRender(QWidget):
 
         g2.addWidget(QLabel("Zoom:"), 0, 2)
         self.spin_zoom = QDoubleSpinBox()
-        self.spin_zoom.setRange(0.7, 2.2)
+        self.spin_zoom.setRange(0.3, 2.5)
         self.spin_zoom.setSingleStep(0.05)
         self.spin_zoom.setValue(1.60)
         self.spin_zoom.setButtonSymbols(QAbstractSpinBox.NoButtons)
@@ -257,26 +280,22 @@ class TabRender(QWidget):
         g3.addWidget(QLabel("VPN:"), 0, 0)
         self.cbo_up_vpn = QComboBox()
         self.cbo_up_vpn.addItems(["ExpressVPN CLI", "HMA Proxy Farm", "ExpressVPN Proxy Farm"])
-        self.cbo_up_vpn.currentTextChanged.connect(lambda _: self._save_upload_cfg())
         g3.addWidget(self.cbo_up_vpn, 0, 1)
 
         g3.addWidget(QLabel("Ngày:"), 0, 2)
         self.spin_up_days = QSpinBox()
         self.spin_up_days.setRange(0, 10)
-        self.spin_up_days.setValue(0)
         self.spin_up_days.setSpecialValueText("Ngay")
         self.spin_up_days.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self.spin_up_days.setAlignment(Qt.AlignCenter)
         self.spin_up_days.setMaximumWidth(48)
         self.spin_up_days.setToolTip("Ngay (0) = Đăng ngay lập tức từng Part; 1..10 = Chia lịch N ngày")
-        self.spin_up_days.valueChanged.connect(lambda _: self._save_upload_cfg())
         g3.addWidget(self.spin_up_days, 0, 3)
 
         up_chk_row = QHBoxLayout()
         up_chk_row.setSpacing(6)
         self.chk_up_hide_d2 = QCheckBox("🙈 Ẩn Chrome (Desktop 2)")
         self.chk_up_hide_d2.setToolTip("Bỏ tích = Hiện Chrome trực tiếp; Tích = Ẩn sang Desktop 2")
-        self.chk_up_hide_d2.stateChanged.connect(lambda _: self._save_upload_cfg())
         up_chk_row.addWidget(self.chk_up_hide_d2, 1)
 
         btn_up_kho = QPushButton("📁 Kho")
@@ -288,6 +307,18 @@ class TabRender(QWidget):
         mv.addWidget(gb_up)
 
         mv.addStretch()
+
+        save_row = QHBoxLayout()
+        self.btn_save_config = QPushButton("💾 Lưu cấu hình")
+        self.btn_save_config.setProperty("class", "btn-primary")
+        self.btn_save_config.setToolTip("Lưu và kiểm tra lại cấu hình Đăng và Render. Các thay đổi vẫn được tự động lưu.")
+        self.btn_save_config.clicked.connect(self._save_config_now)
+        save_row.addWidget(self.btn_save_config)
+        self.lbl_save_status = QLabel("Tự động lưu")
+        self.lbl_save_status.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.lbl_save_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        save_row.addWidget(self.lbl_save_status, 1)
+        mv.addLayout(save_row)
 
         act_box = QHBoxLayout()
         act_box.setSpacing(4)
@@ -308,7 +339,8 @@ class TabRender(QWidget):
         self.btn_stop.setMinimumHeight(34)
         self.btn_stop.setFixedWidth(36)
         self.btn_stop.setEnabled(False)
-        self.btn_stop.clicked.connect(self.stop_pipeline)
+        self.btn_stop.setToolTip("Dừng cả render và đăng của phiên, giữ tiến độ để tiếp tục")
+        self.btn_stop.clicked.connect(lambda: self.stop_pipeline())
         act_box.addWidget(self.btn_stop)
         mv.addLayout(act_box)
 
@@ -353,17 +385,49 @@ class TabRender(QWidget):
         splitter.setSizes([255, 310, 485])
         root.addWidget(splitter, 1)
 
-    def refresh_group_selector(self):
-        cur = self.cbo_group_filter.currentData() or "GROUP_1"
-        self.cbo_group_filter.blockSignals(True)
-        self.cbo_group_filter.clear()
-        self.cbo_group_filter.addItem("Nhóm 1", "GROUP_1")
-        idx = self.cbo_group_filter.findData(cur)
-        self.cbo_group_filter.setCurrentIndex(idx if idx >= 0 else 0)
-        self.cbo_group_filter.blockSignals(False)
+    def refresh_group_selector(self, accounts=None):
+        if accounts is None:
+            accounts = self._active_accounts()
+        combo = self.cbo_group_filter
+        current = combo.currentData() if combo.count() else db_manager.get_meta("last_render_group", "T1")
+        counts = Counter(account.get("render_group") or "T1" for account in accounts)
+        with QSignalBlocker(combo):
+            combo.clear()
+            for group in db_manager.list_render_groups():
+                combo.addItem(f"{group} ({counts[group]} nick)", group)
+            combo.addItem(f"Tất cả ({len(accounts)} nick)", "")
+            index = combo.findData(current)
+            combo.setCurrentIndex(max(0, index))
+            if index < 0:
+                self._new_session = False
+
+    def _change_group(self):
+        self._new_session = False
+        with QSignalBlocker(self.txt_lot_filter):
+            self.txt_lot_filter.clear()
+        self.reload_accounts()
+
+    def _active_accounts(self):
+        return [account for account in db_manager.get_active_accounts()
+                if (account.get("status") or "running").lower() not in ("paused", "graduated")]
 
     def refresh_country_selector(self):
         self.refresh_group_selector()
+
+    def _connect_config_signals(self):
+        for combo in (self.cbo_split_mode, self.cbo_bg_style, self.cbo_color, self.cbo_speed):
+            combo.currentIndexChanged.connect(self._save_render_cfg)
+        for check in (self.chk_limiter, self.chk_mirror, self.chk_force_cpu, self.chk_header, self.chk_part_badge):
+            check.toggled.connect(self._save_render_cfg)
+        self.txt_split_count.textChanged.connect(self._save_render_cfg)
+        self.spin_zoom.valueChanged.connect(self._on_zoom_changed)
+        self.cbo_up_vpn.currentTextChanged.connect(self._save_upload_cfg)
+        self.spin_up_days.valueChanged.connect(self._save_upload_cfg)
+        self.chk_up_hide_d2.toggled.connect(self._save_upload_cfg)
+
+    def _on_zoom_changed(self, zoom: float):
+        self.video_scale_x = self.video_scale_y = round(zoom * 100, 2)
+        self._save_render_cfg()
 
     def _show_916_preview(self):
         from ui.dialog_overlay_studio import OverlayPositionStudioDialog
@@ -387,8 +451,9 @@ class TabRender(QWidget):
             self.video_scale_y = float(updated.get("video_scale_y", self.video_scale_y))
             self.video_x_pct = float(updated.get("video_x_pct", self.video_x_pct))
             self.video_y_pct = float(updated.get("video_y_pct", self.video_y_pct))
-            self.spin_zoom.setValue(round(self.video_scale_y / 100.0, 2))
-            self.collect_ui_cfg()
+            with QSignalBlocker(self.spin_zoom):
+                self.spin_zoom.setValue(round(self.video_scale_y / 100.0, 2))
+            self._save_render_cfg()
 
     def load_cfg_to_ui(self):
         c = self.cfg
@@ -416,70 +481,69 @@ class TabRender(QWidget):
         self.chk_force_cpu.setChecked(bool(c.get("force_cpu", False)))
         self.chk_header.setChecked(bool(c.get("show_header", True)))
         self.chk_part_badge.setChecked(bool(c.get("show_part", True)))
+        self._saved_render = self._render_values()
         self.load_upload_cfg_to_ui()
 
     def load_upload_cfg_to_ui(self):
-        import json as _json
-        data = {}
-        if UPLOAD_CFG_FILE.is_file():
-            try:
-                data = _json.loads(UPLOAD_CFG_FILE.read_text(encoding="utf-8"))
-            except Exception:
-                data = {}
-        widgets = (self.cbo_up_vpn, self.spin_up_days, self.chk_up_hide_d2)
-        for w in widgets:
-            w.blockSignals(True)
-        vpn_txt = str(data.get("vpn_choice") or "ExpressVPN CLI")
-        idx_v = self.cbo_up_vpn.findText(vpn_txt)
-        if idx_v >= 0:
-            self.cbo_up_vpn.setCurrentIndex(idx_v)
-        raw_days = data.get("schedule_days", 0)
-        self.spin_up_days.setValue(max(0, int(raw_days if raw_days is not None else 0)))
-        self.chk_up_hide_d2.setChecked(bool(data.get("hide_desktop2", False)))
-        self._up_custom_outdir = str(data.get("custom_outdir") or str(BASE_DIR / "outputs"))
-        for w in widgets:
-            w.blockSignals(False)
+        data = load_upload_config(UPLOAD_CFG_FILE)
+        with QSignalBlocker(self.cbo_up_vpn), QSignalBlocker(self.spin_up_days), QSignalBlocker(self.chk_up_hide_d2):
+            self.cbo_up_vpn.setCurrentText(str(data["vpn_choice"]))
+            self.spin_up_days.setValue(data["schedule_days"])
+            self.chk_up_hide_d2.setChecked(bool(data["hide_desktop2"]))
+        self._up_custom_outdir = str(data.get("custom_outdir") or OUTPUTS_DIR)
+        self._saved_upload = self._upload_values()
 
     def _browse_upload_outdir(self):
-        cur = getattr(self, "_up_custom_outdir", str(BASE_DIR / "outputs"))
-        chosen = QFileDialog.getExistingDirectory(self, "Chọn thư mục kho Outputs để đăng", cur)
+        chosen = QFileDialog.getExistingDirectory(self, "Chọn thư mục kho Outputs để đăng", self._up_custom_outdir)
         if chosen:
             self._up_custom_outdir = chosen
-            self._save_upload_cfg()
-            self.log(f"📁 Đã đổi thư mục kho đăng: {chosen}")
+            if self._save_upload_cfg():
+                self.log(f"📁 Đã đổi thư mục kho đăng: {chosen}")
 
-    def _save_upload_cfg(self):
-        import json as _json
-        data = {}
-        if UPLOAD_CFG_FILE.is_file():
-            try:
-                data = _json.loads(UPLOAD_CFG_FILE.read_text(encoding="utf-8"))
-            except Exception:
-                data = {}
-        data.setdefault("parallel", 1)
-        data.setdefault("follow_gui", True)
-        data.setdefault("turbo", True)
-        data.update({
+    def _upload_values(self) -> Dict[str, Any]:
+        return {
             "vpn_choice": self.cbo_up_vpn.currentText(),
-            "schedule_days": max(0, int(self.spin_up_days.value())),
-            "hide_desktop2": bool(self.chk_up_hide_d2.isChecked()),
-            "custom_outdir": getattr(self, "_up_custom_outdir", data.get("custom_outdir") or str(BASE_DIR / "outputs")),
-        })
-        try:
-            UPLOAD_CFG_FILE.parent.mkdir(parents=True, exist_ok=True)
-            UPLOAD_CFG_FILE.write_text(_json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
-        self.upload_config_changed_signal.emit()
+            "schedule_days": self.spin_up_days.value(),
+            "hide_desktop2": self.chk_up_hide_d2.isChecked(),
+            "custom_outdir": self._up_custom_outdir,
+        }
 
-    def collect_ui_cfg(self) -> Dict[str, Any]:
+    def _show_save_status(self, section: str, saved: bool):
+        if saved:
+            self._config_errors.discard(section)
+        else:
+            self._config_errors.add(section)
+        if self._config_errors:
+            self.lbl_save_status.setText("Lỗi lưu: " + ", ".join(sorted(self._config_errors)))
+            self.lbl_save_status.setStyleSheet("color: #fb7185; font-size: 11px; font-weight: 600;")
+            self.lbl_save_status.setToolTip("Kiểm tra quyền ghi thư mục data rồi bấm Lưu cấu hình để thử lại.")
+        else:
+            self.lbl_save_status.setText(f"✓ Đã lưu lúc {datetime.now():%H:%M:%S}")
+            self.lbl_save_status.setStyleSheet("color: #34d399; font-size: 11px; font-weight: 600;")
+            self.lbl_save_status.setToolTip("Đã đọc lại và xác nhận dữ liệu vừa lưu.")
+
+    def _save_upload_cfg(self, *, force: bool = False) -> bool:
+        values = self._upload_values()
+        changes = {key: value for key, value in values.items() if self._saved_upload[key] != value}
+        if force or "Đăng" in self._config_errors:
+            changes = values
+        if not changes:
+            return True
+        saved = save_upload_config(changes, UPLOAD_CFG_FILE)
+        self._show_save_status("Đăng", saved)
+        if not saved:
+            self.log("❌ Không lưu được cấu hình đăng. Kiểm tra upload_config.json và quyền ghi thư mục data.")
+            return False
+        self._saved_upload = values
+        self.upload_config_changed_signal.emit()
+        return True
+
+    def _render_values(self) -> Dict[str, Any]:
         spd_raw = self.cbo_speed.currentText()
         spd = "None" if "None" in spd_raw else spd_raw
         bg = self.cbo_bg_style.currentText()
         is_sharp = self.banner_style != "rounded"
-        cli_eng = str(load_app_settings().get("cli_preferred_engine") or "cli_auto")
-        new_cfg = {
-            "filter_mode": "ONLY_LONG",
+        return {
             "aspect": self.aspect_str,
             "split_mode": self.cbo_split_mode.currentData() or "sub_60s",
             "split_count": self.txt_split_count.text().strip() or "3~5",
@@ -507,91 +571,150 @@ class TabRender(QWidget):
             "part_font_size": self.part_font_size,
             "part_fmt": self.part_fmt or ("part" if is_sharp else "Part"),
             "show_part": self.chk_part_badge.isChecked(),
-            "ai_title_mode": cli_eng,
-            "max_ready_backlog": 4,
         }
-        save_render_config(new_cfg)
-        self.cfg.update(new_cfg)
-        return dict(self.cfg)
+
+    def _save_render_cfg(self, *, force: bool = False) -> bool:
+        values = self._render_values()
+        if not force and "Render" not in self._config_errors and values == self._saved_render:
+            return True
+        saved = save_render_config(values)
+        self._show_save_status("Render", saved)
+        if not saved:
+            self.log("❌ Không lưu được cấu hình render. Kiểm tra render_config.json và quyền ghi thư mục data.")
+            return False
+        self._saved_render = values
+        self.cfg.update(values)
+        return True
+
+    def flush_settings(self, *, force: bool = False) -> bool:
+        self.spin_up_days.interpretText()
+        self.spin_zoom.interpretText()
+        upload_ok = self._save_upload_cfg(force=force)
+        return self._save_render_cfg(force=force) and upload_ok
+
+    def _save_config_now(self):
+        if self.flush_settings(force=True):
+            days = self.spin_up_days.value()
+            schedule = f"{days} ngày" if days else "Đăng ngay"
+            self.log(f"✅ Đã lưu và kiểm tra cấu hình Đăng và Render. Lịch: {schedule}.")
+
+    def collect_ui_cfg(self) -> Dict[str, Any]:
+        cfg = {**self.cfg, **self._render_values()}
+        cfg["ai_title_mode"] = str(load_app_settings().get("cli_preferred_engine") or "cli_auto")
+        return cfg
+
+    def _busy(self):
+        window = self.window()
+        upload = getattr(window, "_tab_instances", {}).get(3)
+        return self._session_running or bool(upload and (
+            getattr(upload, "session_busy", False) or getattr(upload, "cleanup_busy", False)
+            or upload.is_running_batch or upload.workers
+        ))
+
+    def _show_session(self, session, group, visible_ids, group_ids):
+        busy = self._busy()
+        if not busy:
+            self._auto_upload_active = False
+        statuses = session["items"] if session else {}
+        counts = Counter(statuses.values())
+        visible = Counter(statuses.get(aid, "outside") for aid in visible_ids)
+        done = counts["done"]
+        failed = counts["failed"]
+        total = sum(counts.values())
+        remaining = total - done - failed
+        label = group or "Tất cả"
+        if session:
+            mode = "Đăng" if session["auto_upload"] else "Cất kho"
+            running = counts["running"] + counts["uploading"] if busy else 0
+            unavailable = sum(aid not in group_ids and status != "done" for aid, status in statuses.items())
+            warning = f"\n{unavailable} nick đã chuyển nhóm hoặc không còn hoạt động" if unavailable else ""
+            self.lbl_session.setText(
+                f"{label} · {mode} · Xong {done}/{total} · Lỗi {failed}\n"
+                f"Đang chạy {running} · Chờ {remaining - running}{warning}"
+            )
+        else:
+            hint = "Bỏ tích nick đã chạy ở bản cũ." if not self._new_session else "Kiểm tra nick trước khi chạy lại."
+            self.lbl_session.setText(f"{label} · {len(visible_ids)} nick · Chọn nick để bắt đầu phiên\n{hint}")
+        self.btn_resume.setEnabled(not busy and any(visible[state] for state in ("pending", "running", "ready", "uploading")))
+        self.btn_retry.setEnabled(not busy and visible["failed"] > 0)
+        self.btn_new.setEnabled(not busy and bool(session))
+        self.btn_stream_run.setEnabled(not busy and not session and bool(visible_ids))
+        self.btn_render_only.setEnabled(not busy and not session and bool(visible_ids))
+        self.btn_stop.setEnabled(self._session_running or (busy and self._auto_upload_active))
+        self.cbo_group_filter.setEnabled(not busy)
+        self.btn_resume.setToolTip("Tiếp tục các nick đã tích còn dở, giữ nguyên chế độ của phiên")
+        self.btn_retry.setToolTip("Chỉ chạy lại các nick lỗi trong phiên sau khi đã kiểm tra")
+        if not self._session_running:
+            self.prog.setRange(0, max(1, total))
+            self.prog.setValue(done)
+            self.prog.setFormat(f"Phiên: {done}/{total} xong · {failed} lỗi" if session else "Sẵn sàng chạy cuốn chiếu")
 
     def reload_accounts(self):
-        group_sel = self.cbo_group_filter.currentData() or "GROUP_1"
+        active_accs = self._active_accounts()
+        self.refresh_group_selector(active_accs)
+        group = self.cbo_group_filter.currentData()
         lot_kw = self.txt_lot_filter.text().strip().lower()
-        today = datetime.now().strftime("%Y-%m-%d")
-
-        active_accs = [
-            a for a in db_manager.get_active_accounts()
-            if (a.get("status") or "running").lower() not in ("paused", "graduated")
-        ]
-        filtered: List[Dict[str, Any]] = []
-        for a in active_accs:
-            if group_sel != "GROUP_1":
-                acc_grp = str(a.get("group_name") or "GROUP_1").strip()
-                if acc_grp != group_sel:
-                    continue
-            note = (a.get("gpm_note") or a.get("phone_note") or "").strip()
-            if lot_kw and lot_kw not in note.lower():
+        session = None if self._new_session else db_manager.get_render_session(group)
+        statuses = session["items"] if session else {}
+        selection_key = (group, session["id"] if session else None)
+        if self._selection_key == selection_key:
+            for row in range(self.tbl_accs.rowCount()):
+                item = self.tbl_accs.item(row, 0)
+                if item and item.flags() & Qt.ItemIsUserCheckable:
+                    self._checked_accounts[item.data(Qt.UserRole)["id"]] = item.checkState() == Qt.Checked
+        else:
+            self._checked_accounts.clear()
+        self._selection_key = selection_key
+        filtered = []
+        group_ids = set()
+        for account in active_accs:
+            if group and (account.get("render_group") or "T1") != group:
                 continue
-            filtered.append(a)
+            group_ids.add(account["id"])
+            note = (account.get("gpm_note") or account.get("phone_note") or "").strip()
+            if not lot_kw or lot_kw in note.lower():
+                filtered.append(account)
 
-        # Ghi nhớ trạng thái tích hiện tại để chuyển tab qua lại KHÔNG tự tích lại full bảng!
-        has_prev_rows = bool(getattr(self, "_has_loaded_accounts", False))
-        prev_checked_ids = set()
-        prev_known_ids = set()
-        if has_prev_rows:
-            for r_old in range(self.tbl_accs.rowCount()):
-                it_old = self.tbl_accs.item(r_old, 0)
-                if not it_old:
-                    continue
-                acc_old = it_old.data(Qt.UserRole) or {}
-                aid_old = acc_old.get("id")
-                if aid_old is not None:
-                    prev_known_ids.add(int(aid_old))
-                    if it_old.checkState() == Qt.Checked:
-                        prev_checked_ids.add(int(aid_old))
-
+        self._show_session(session, group, {account["id"] for account in filtered}, group_ids)
+        busy = self._busy()
+        labels = {
+            "done": ("✅ Xong", "#10b981"), "failed": ("Lỗi", "#fb7185"),
+            "pending": ("Chờ", "#fbbf24"), "ready": ("Chờ đăng", "#60a5fa"),
+            "running": ("Xử lý" if busy else "Dở dang", "#60a5fa"),
+            "uploading": ("Đang up" if busy else "Up dở", "#60a5fa"),
+            "outside": ("Ngoài phiên", "#94a3b8"),
+        }
         was_sorting = self.tbl_accs.isSortingEnabled()
         self.tbl_accs.setSortingEnabled(False)
         try:
             self.tbl_accs.setRowCount(len(filtered))
-            for r, acc in enumerate(filtered):
-                aid = int(acc["id"])
-                note = (acc.get("gpm_note") or acc.get("phone_note") or f"#{aid}").strip()
-                done_today = str(acc.get("last_uploaded_date") or "").strip() == today
-
-                chk = SortableTableItem("", sort_key=aid)
-                chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-                if has_prev_rows and aid in prev_known_ids:
-                    should_check = aid in prev_checked_ids
-                else:
-                    should_check = not done_today
-                chk.setCheckState(Qt.Checked if should_check else Qt.Unchecked)
-                chk.setData(Qt.UserRole, acc)
-                self.tbl_accs.setItem(r, 0, chk)
-                self.tbl_accs.setItem(r, 1, SortableTableItem(note, sort_key=natural_sort_key(note)))
-
-                cc = (acc.get("group_country_code") or "US").upper()
-                yt_nm = acc.get("source_group_name") or "—"
-                self.tbl_accs.setItem(r, 2, SortableTableItem(f"[{cc}] {yt_nm}", sort_key=(cc, yt_nm.lower())))
-
-                it_td = SortableTableItem("✅ Xong" if done_today else "⏳ Chờ", sort_key=(1 if done_today else 0, natural_sort_key(note)))
-                it_td.setForeground(QColor("#10b981" if done_today else "#fbbf24"))
-                it_td.setTextAlignment(Qt.AlignCenter)
-                self.tbl_accs.setItem(r, 3, it_td)
+            for row, account in enumerate(filtered):
+                aid = int(account["id"])
+                note = (account.get("gpm_note") or account.get("phone_note") or f"#{aid}").strip()
+                status = statuses.get(aid, "outside" if session else "pending")
+                selectable = status not in ("done", "outside", "failed")
+                check = SortableTableItem("", sort_key=aid)
+                check.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled if selectable else Qt.NoItemFlags)
+                check.setCheckState(Qt.Checked if selectable and self._checked_accounts.get(aid, True) else Qt.Unchecked)
+                check.setData(Qt.UserRole, account)
+                self.tbl_accs.setItem(row, 0, check)
+                self.tbl_accs.setItem(row, 1, SortableTableItem(note, sort_key=natural_sort_key(note)))
+                country = (account.get("group_country_code") or "US").upper()
+                source = account.get("source_group_name") or "—"
+                self.tbl_accs.setItem(row, 2, SortableTableItem(f"[{country}] {source}", sort_key=(country, source.lower())))
+                label, color = labels[status]
+                state = SortableTableItem(label, sort_key=(status, natural_sort_key(note)))
+                state.setForeground(QColor(color))
+                state.setTextAlignment(Qt.AlignCenter)
+                self.tbl_accs.setItem(row, 3, state)
         finally:
-            if was_sorting:
-                self.tbl_accs.setSortingEnabled(True)
-        self._has_loaded_accounts = True
+            self.tbl_accs.setSortingEnabled(was_sorting)
 
-    def _select_rows(self, only_not_uploaded: bool):
-        today = datetime.now().strftime("%Y-%m-%d")
-        for r in range(self.tbl_accs.rowCount()):
-            it = self.tbl_accs.item(r, 0)
-            if not it:
-                continue
-            acc = it.data(Qt.UserRole) or {}
-            done_today = str(acc.get("last_uploaded_date") or "").strip() == today
-            it.setCheckState(Qt.Checked if (not only_not_uploaded or not done_today) else Qt.Unchecked)
+    def _select_rows(self):
+        for row in range(self.tbl_accs.rowCount()):
+            item = self.tbl_accs.item(row, 0)
+            if item and item.flags() & Qt.ItemIsUserCheckable:
+                item.setCheckState(Qt.Checked)
 
     def _unselect_all(self):
         for r in range(self.tbl_accs.rowCount()):
@@ -603,40 +726,108 @@ class TabRender(QWidget):
         ts = datetime.now().strftime("%H:%M:%S")
         self._log_buf.push(f"[{ts}] {msg}")
 
-    def start_pipeline(self, auto_upload: bool = True):
-        if self.worker and self.worker.isRunning():
+    def prepare_new_session(self):
+        if self._busy():
             return
-        selected = [
-            self.tbl_accs.item(r, 0).data(Qt.UserRole)
-            for r in range(self.tbl_accs.rowCount())
-            if self.tbl_accs.item(r, 0) and self.tbl_accs.item(r, 0).checkState() == Qt.Checked
-        ]
-        if not selected:
-            QMessageBox.information(self, "Chưa chọn kênh", "Hãy tích chọn ít nhất 1 kênh đang chạy ở bảng bên trái!")
+        group = self.cbo_group_filter.currentData()
+        if QMessageBox.question(
+            self, "Tạo phiên mới", f"Chạy lượt mới cho {group or 'Tất cả'}? Các nick đã xong có thể được chạy lại. "
+            "Tiến độ phiên cũ chỉ được thay thế khi bấm chạy. Lịch sử video vẫn được giữ.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
             return
+        self._new_session = True
+        self._selection_key = None
+        with QSignalBlocker(self.txt_lot_filter):
+            self.txt_lot_filter.clear()
+        self.reload_accounts()
 
+    def resume_session(self, retry: bool = False):
+        self.start_pipeline(resume=True, retry=retry)
+
+    def start_pipeline(self, auto_upload: bool = True, *, resume: bool = False, retry: bool = False):
+        if self._busy() or (self.worker and self.worker.isRunning()):
+            return
+        if not self.flush_settings():
+            QMessageBox.warning(self, "Chưa lưu cấu hình", "Không thể lưu cấu hình đăng hoặc render. Đã dừng để tránh chạy sai lịch.")
+            return
+        group = self.cbo_group_filter.currentData()
+        session = db_manager.get_render_session(group)
+        if (resume and not session) or (not resume and session and not self._new_session):
+            self.reload_accounts()
+            return
+        selected_ids = []
+        for row in range(self.tbl_accs.rowCount()):
+            item = self.tbl_accs.item(row, 0)
+            if item and (retry or item.checkState() == Qt.Checked):
+                selected_ids.append(int(item.data(Qt.UserRole)["id"]))
+        active = {int(account["id"]): account for account in self._active_accounts()
+                  if not group or (account.get("render_group") or "T1") == group}
+        selected = []
+        for aid in dict.fromkeys(selected_ids):
+            if aid not in active:
+                continue
+            if resume:
+                status = session["items"].get(aid)
+                if not status or status == "done" or (status == "failed") != retry:
+                    continue
+            selected.append(dict(active[aid]))
+        if not selected:
+            QMessageBox.information(self, "Không có nick phù hợp", "Kiểm tra nhóm, bộ lọc và các nick còn lại trong phiên.")
+            return
+        label = group or "Tất cả"
+        notes = [(account.get("gpm_note") or account.get("phone_note") or "").strip().upper() for account in selected]
+        if not all(notes) or len(set(notes)) != len(notes):
+            QMessageBox.warning(self, "Trùng hoặc thiếu mã nick", "Kiểm tra mã note của các nick đã chọn để tránh đăng nhầm thư mục.")
+            return
+        if retry and QMessageBox.question(
+            self, "Chạy lại nick lỗi", f"Chạy lại {len(selected)} nick lỗi của {label}? Hãy kiểm tra đăng nhập và các phần đã đăng trước khi thử lại.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        if resume:
+            interrupted = sum(session["items"][account["id"]] == "uploading" for account in selected)
+            if interrupted and QMessageBox.question(
+                self, "Phiên bị gián đoạn", f"Có {interrupted} nick dừng khi đang đăng. Hãy kiểm tra tiến độ trên TikTok trước khi tiếp tục để tránh đăng trùng. Tiếp tục?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+        try:
+            db_manager.set_meta("last_render_group", group)
+            if resume:
+                auto_upload = session["auto_upload"]
+                session_id = session["id"]
+                for account in selected:
+                    aid = account["id"]
+                    account["render_session_folder"] = session["folders"].get(aid, "")
+                    account["render_session_retry"] = retry
+                    if retry and not db_manager.set_render_session_status(session_id, aid, "pending"):
+                        raise RuntimeError("Không thể khôi phục nick lỗi trong phiên.")
+            else:
+                session_id = db_manager.create_render_session(group, [account["id"] for account in selected], auto_upload)
+            for account in selected:
+                account["render_session_id"] = session_id
+        except Exception as exc:
+            QMessageBox.warning(self, "Không thể lưu phiên", str(exc))
+            self.reload_accounts()
+            return
+        self._new_session = False
+        self._session_running = True
+        self._auto_upload_active = auto_upload
         cfg = self.collect_ui_cfg()
         cfg["auto_upload_after_render"] = auto_upload
-        self._auto_upload_active = auto_upload
-
-        self.btn_stream_run.setEnabled(False)
-        self.btn_render_only.setEnabled(False)
-        self.btn_stop.setEnabled(True)
+        self.reload_accounts()
         self.prog.setRange(0, len(selected))
         self.prog.setValue(0)
-
-        mode_str = "QUÉT ➔ RENDER ➔ ĐĂNG LUÔN" if auto_upload else "CHỈ RENDER CẤT KHO"
-        self.log(f"⚡ BẮT ĐẦU {mode_str} ({len(selected)} KÊNH)...")
-
+        mode = "QUÉT ➔ RENDER ➔ ĐĂNG" if auto_upload else "CHỈ RENDER CẤT KHO"
+        action = "CHẠY LẠI LỖI" if retry else ("TIẾP TỤC" if resume else "BẮT ĐẦU")
+        self.log(f"⚡ {action} {mode} · {label} · Phiên #{session_id} ({len(selected)} nick)")
         if auto_upload:
-            lot_lbl = self.txt_lot_filter.text().strip() or f"{len(selected)} nick"
-            self.producer_started_signal.emit(selected, lot_lbl)
-
+            self.producer_started_signal.emit(selected, label)
         self.worker = AutoTTPipelineWorker(
             accounts=selected,
             render_config=cfg,
             auto_swap_on_exhausted=True,
-            skip_uploaded_today=True,
             parent=self,
         )
         self.worker.log_signal.connect(self.log)
@@ -651,29 +842,33 @@ class TabRender(QWidget):
         self.prog.setRange(0, max(1, tot))
         self.prog.setValue(cur)
         self.prog.setFormat(text)
+        self.reload_accounts()
 
-    def _on_channel_started(self, ma_note: str):
+    def _on_channel_started(self, ma_note: str, out_folder: str):
         if getattr(self, "_auto_upload_active", False):
-            self.producer_channel_started_signal.emit(ma_note)
+            self.producer_channel_started_signal.emit(ma_note, out_folder)
 
     def _on_channel_ready(self, ma_note: str, out_folder: str):
         if getattr(self, "_auto_upload_active", False):
-            self.producer_channel_ready_signal.emit(ma_note)
+            self.producer_channel_ready_signal.emit(ma_note, out_folder)
 
     def _on_backlog_stall(self, _ready_cnt: int = 0):
         if getattr(self, "_auto_upload_active", False):
             self.producer_backlog_signal.emit()
 
-    def stop_pipeline(self):
+    def stop_pipeline(self, *, stop_upload: bool = True):
+        if self._auto_upload_active:
+            self._auto_upload_active = False
+            if stop_upload:
+                self.producer_stop_signal.emit()
         if self.worker and self.worker.isRunning():
             self.log("🛑 Đang dừng an toàn luồng Tải & Render...")
             self.worker.cancel()
+        self.reload_accounts()
 
     def _on_finished(self, ok_cnt: int, fail_cnt: int, exh_cnt: int):
-        self.btn_stream_run.setEnabled(True)
-        self.btn_render_only.setEnabled(True)
-        self.btn_stop.setEnabled(False)
+        self._session_running = False
         if getattr(self, "_auto_upload_active", False):
             self.producer_finished_signal.emit()
-        self.log(f"🏁 HOÀN TẤT: Thành công {ok_cnt} | Lỗi {fail_cnt} | Cạn bài {exh_cnt}.")
+        self.log(f"🏁 Kết thúc luồng render: Thành công {ok_cnt} | Lỗi {fail_cnt} | Cạn bài {exh_cnt}.")
         self.reload_accounts()

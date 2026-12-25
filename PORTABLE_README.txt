@@ -1,11 +1,22 @@
-AutoTT v1.4.5 - BAN PORTABLE (Windows 10/11 64-bit)
+AutoTT v1.4.8 - BAN PORTABLE (Windows 10/11 64-bit)
 ====================================================
 
 CACH CHAY
 ---------
 1. Giai nen toan bo thu muc AutoTT ra mot noi bat ky (vd: D:\AutoTT).
 2. Mo thu muc AutoTT, chay AutoTT.exe (hoac Run-AutoTT.bat).
+   Chon Yes khi Windows hoi quyen Administrator. Neu tu choi, AutoTT se khong mo.
 3. Lan dau chay, tool se tu tao database va cau hinh tai thu muc data\.
+4. Tab Quet & Render tu luu khi thay doi. Bam Luu cau hinh de ghi va kiem tra lai ca Dang va Render.
+
+CHAY THEO NHOM VA PHIEN
+-----------------------
+- Nick cu va moi mac dinh o T1. Tich nick, chuot phai > Gan nhom de tao T2, T3 hoac ten tuy y.
+- Quet & Render: chon nhom, bo tich nick khong muon chay, chon Dang hoac Cat kho.
+- Qua 0h khong tu reset. Mo lai chon Tiep tuc, Chay lai loi hoac Tao phien moi.
+- Neu bi ngat luc dang, kiem tra cac phan da dang truoc khi tiep tuc.
+- Lan dau nang cap tu ban cu: bo tich cac nick vua chay xong truoc khi bat dau phien dau tien.
+- Moi nhom va muc Tat ca co phien rieng. So ngay dang chi dung de chia lich cac phan.
 
 QUET VIEW KHI UP VA AUTO DOI YOUTUBE
 -------------------------------------
@@ -20,6 +31,8 @@ TU DONG CAP NHAT
 - Moi lan mo/khoi dong lai, AutoTT tu kiem tra GitHub Release moi.
 - Co ban moi se tu tai, cai va khoi dong lai; giu nguyen data\, config\, downloads\, outputs\, temp\.
 - Neu dang Render/Upload, tool se cho xong job roi moi cap nhat.
+- Truoc khi cai, tool sao luu cau hinh vao data\backups\pre_update_* va kiem tra lai truoc khi mo.
+- Neu giai nen sang thu muc moi, hay dung AutoTT-Migrate-Data.bat de mang theo cau hinh cu.
 
 DA KEM SAN TRONG BO CAI
 -----------------------
@@ -37,7 +50,7 @@ CAN CAI THEM TREN MAY MOI (DE DUNG DAY DU TINH NANG)
 - Cookie YouTube / API key / tai khoan TikTok: KHONG kem trong bo cai.
   Hay mo phan Cai dat trong tool de nhap cau hinh cua ban.
 
-CHUYEN DU LIEU TU BAN CU (v1.3.0 / v1.3.1)
+CHUYEN DU LIEU TU BAN CU
 -------------------------------------------
 - Tai file AutoTT-Migrate-Data.bat trong muc Release (hoac file co san trong thu muc AutoTT).
 - Dat file BAT vao thu muc chua AutoTT.exe cua ban moi roi nhan dup.
@@ -57,6 +70,9 @@ LUU Y
 - Neu can mang du lieu tu may cu, hay copy thu cong:
     data\autott.db
     data\app_settings.json
+    data\upload_config.json
+    data\render_config.json
+    countries.txt
   qua may moi (khong chia se cong khai).
 - Tinh nang dat tieu de AI tu dong la tuy chon: neu may co Codex CLI /
   Antigravity CLI / Gemini CLI thi tool se dung; neu khong co, tool dung

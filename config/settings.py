@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 from typing import Dict, Any
 
-from core.safe_file_io import safe_atomic_write_json
+from core.safe_file_io import safe_atomic_write_bytes, safe_atomic_write_json
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
@@ -42,10 +42,22 @@ UPLOAD_CFG_FILE = DATA_DIR / "upload_config.json"
 LEGACY_UPLOAD_CFG_FILE = DATA_DIR / "upload_v32_config.json"
 YOUTUBE_COOKIE_FILE = CONFIG_DIR / "youtube_cookies.txt"
 
+
+def ensure_country_defaults(app_dir: Path, bundled_dir: Path) -> None:
+    target = app_dir / "countries.txt"
+    template = bundled_dir / "countries.txt"
+    if not target.exists() and template.is_file():
+        safe_atomic_write_bytes(target, template.read_bytes())
+
+
+if getattr(sys, "frozen", False) and _meipass:
+    ensure_country_defaults(BASE_DIR, Path(_meipass))
+
 if not UPLOAD_CFG_FILE.exists() and LEGACY_UPLOAD_CFG_FILE.is_file():
     try:
-        UPLOAD_CFG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        UPLOAD_CFG_FILE.write_text(LEGACY_UPLOAD_CFG_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+        legacy_upload = json.loads(LEGACY_UPLOAD_CFG_FILE.read_text(encoding="utf-8-sig"))
+        if isinstance(legacy_upload, dict):
+            safe_atomic_write_json(UPLOAD_CFG_FILE, legacy_upload)
     except Exception:
         pass
 
@@ -53,7 +65,7 @@ DEFAULT_GPM_URL = "http://127.0.0.1:19995"
 
 APP_NAME = "AutoTT"
 APP_SUBTITLE = "YOUTUBE CHANNEL ➔ CLI AI ➔ GPU RENDER ➔ TIKTOK AUTO"
-APP_VERSION = "v1.4.5"
+APP_VERSION = "v1.4.8"
 
 DEFAULT_AI_PROMPT_TEMPLATE = (
     "Original video title: \"{original_title}\"\n"
@@ -104,6 +116,12 @@ DEFAULT_RENDER_CONFIG: Dict[str, Any] = {
 }
 
 DEFAULT_UPLOAD_CONFIG: Dict[str, Any] = {
+    "vpn_choice": "ExpressVPN CLI",
+    "parallel": 1,
+    "upload_mode_idx": 0,
+    "turbo": True,
+    "hide_desktop2": False,
+    "follow_gui": True,
     "is_schedule": True,
     "schedule_days": 2,
     "interval_minutes": 30,
@@ -169,29 +187,63 @@ def save_app_settings(new_settings: Dict[str, Any]) -> bool:
         return False
 
 
-def load_render_config() -> Dict[str, Any]:
-    cfg = dict(DEFAULT_RENDER_CONFIG)
-    if RENDER_CFG_FILE.exists():
+def _read_config(path: Path) -> Dict[str, Any]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Cấu hình không hợp lệ: {path.name}")
+    return data
+
+
+def load_upload_config(path: Path | None = None) -> Dict[str, Any]:
+    cfg = dict(DEFAULT_UPLOAD_CONFIG)
+    try:
+        cfg.update(_read_config(path or UPLOAD_CFG_FILE))
+    except (OSError, ValueError):
+        pass
+    for key, minimum in (("schedule_days", 0), ("parallel", 1)):
         try:
-            loaded = json.loads(RENDER_CFG_FILE.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                # Chuyển đổi tự động config cũ 'deepseek' / 'gemini' sang CLI tương ứng
-                old_ai = str(loaded.get("ai_title_mode") or "")
-                if old_ai == "deepseek":
-                    loaded["ai_title_mode"] = "cli_deepseek"
-                elif old_ai == "gemini":
-                    loaded["ai_title_mode"] = "cli_agy"
-                cfg.update(loaded)
-        except Exception:
-            pass
+            cfg[key] = min(10, max(minimum, int(cfg[key])))
+        except (TypeError, ValueError, OverflowError):
+            cfg[key] = DEFAULT_UPLOAD_CONFIG[key]
+    return cfg
+
+
+def save_upload_config(new_cfg: Dict[str, Any], path: Path | None = None) -> bool:
+    target = path or UPLOAD_CFG_FILE
+    try:
+        current = _read_config(target)
+        current.update(new_cfg)
+        safe_atomic_write_json(target, current)
+        return _read_config(target) == current
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+def load_render_config(*, strict: bool = False) -> Dict[str, Any]:
+    cfg = dict(DEFAULT_RENDER_CONFIG)
+    try:
+        loaded = _read_config(RENDER_CFG_FILE)
+    except (OSError, ValueError):
+        if strict:
+            raise
+        return cfg
+    old_ai = str(loaded.get("ai_title_mode") or "")
+    if old_ai == "deepseek":
+        loaded["ai_title_mode"] = "cli_deepseek"
+    elif old_ai == "gemini":
+        loaded["ai_title_mode"] = "cli_agy"
+    cfg.update(loaded)
     return cfg
 
 
 def save_render_config(new_cfg: Dict[str, Any]) -> bool:
     try:
-        cur = load_render_config()
+        cur = load_render_config(strict=True)
         cur.update(new_cfg)
         safe_atomic_write_json(RENDER_CFG_FILE, cur)
-        return True
+        return _read_config(RENDER_CFG_FILE) == cur
     except Exception:
         return False

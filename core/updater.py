@@ -170,6 +170,54 @@ def download_update(
         return {"success": False, "error": str(exc)[:240]}
 
 
+_UPDATE_CONFIG_PS1 = r'''
+$savedConfigs = @()
+function Test-AutoTTConfig([string]$path, [byte[]]$bytes) {
+    if (-not [System.IO.File]::Exists($path)) { return $false }
+    return [System.Collections.StructuralComparisons]::StructuralEqualityComparer.Equals([System.IO.File]::ReadAllBytes($path), $bytes)
+}
+
+function Backup-AutoTTConfig {
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss_fff'
+    $backupDir = Join-Path $AppDir "data\backups\pre_update_$stamp"
+    foreach ($relative in @('data\upload_config.json', 'data\render_config.json', 'data\app_settings.json', 'data\upload_v32_config.json', 'countries.txt')) {
+        $original = Join-Path $AppDir $relative
+        if (-not (Test-Path -LiteralPath $original -PathType Leaf)) { continue }
+        [System.IO.Directory]::CreateDirectory($backupDir) | Out-Null
+        $backup = Join-Path $backupDir ([System.IO.Path]::GetFileName($original))
+        $bytes = [System.IO.File]::ReadAllBytes($original)
+        [System.IO.File]::Copy($original, $backup)
+        if (-not (Test-AutoTTConfig $backup $bytes)) {
+            throw "Khong xac minh duoc ban sao cau hinh: $backup"
+        }
+        [pscustomobject]@{ Original = $original; Backup = $backup; Bytes = $bytes }
+    }
+}
+
+function Restore-AutoTTConfig {
+    $failures = @()
+    foreach ($entry in $savedConfigs) {
+        try {
+            if (Test-AutoTTConfig $entry.Original $entry.Bytes) { continue }
+            [System.IO.File]::WriteAllBytes($entry.Original, $entry.Bytes)
+            if (-not (Test-AutoTTConfig $entry.Original $entry.Bytes)) {
+                throw 'Khoi phuc khong thanh cong'
+            }
+        } catch {
+            $failures += $entry.Backup
+        }
+    }
+    if ($failures.Count -gt 0) {
+        $message = "Tam dung khoi dong de tranh dung sai cau hinh. Kiem tra ban sao: " + ($failures -join '; ')
+        try { Add-Content -LiteralPath (Join-Path $LogDir 'update_error.log') -Value $message -Encoding UTF8 } catch {}
+        Add-Type -AssemblyName PresentationFramework
+        [System.Windows.MessageBox]::Show($message, 'AutoTT Update') | Out-Null
+        exit 1
+    }
+}
+'''
+
+
 _PORTABLE_UPDATE_PS1 = r'''
 param(
     [int]$ParentPid,
@@ -182,6 +230,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $appFull = [System.IO.Path]::GetFullPath($AppDir).TrimEnd('\')
 $work = Join-Path $env:TEMP ("autott_upd_" + [guid]::NewGuid().ToString("N"))
+''' + _UPDATE_CONFIG_PS1 + r'''
 
 function Stop-AppProcesses {
     try {
@@ -238,6 +287,7 @@ try {
     if (-not $exeItem) { throw "Khong tim thay $ExeName trong goi cap nhat" }
     $src = $exeItem.Directory.FullName
     $preserve = @('data', 'config', 'downloads', 'outputs', 'temp')
+    $savedConfigs = @(Backup-AutoTTConfig)
 
     $newInternal = Join-Path $src '_internal'
     $oldInternal = Join-Path $AppDir '_internal'
@@ -281,6 +331,7 @@ try {
         if ($preserve -contains $nm) { return }
         if ($nm -eq '_internal') { return }
         $dst = Join-Path $AppDir $_.Name
+        if ($nm -eq 'countries.txt' -and (Test-Path -LiteralPath $dst)) { return }
         if ($_.PSIsContainer) {
             New-Item -ItemType Directory -Force -Path $dst | Out-Null
             & robocopy $_.FullName $dst /E /IS /NFL /NDL /NJH /NJS /NP /R:15 /W:1 | Out-Null
@@ -313,6 +364,7 @@ try {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $ZipPath -Force -ErrorAction SilentlyContinue
 }
+Restore-AutoTTConfig
 Start-Process -FilePath (Join-Path $AppDir $ExeName) -WorkingDirectory $AppDir
 '''
 
@@ -324,20 +376,27 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+''' + _UPDATE_CONFIG_PS1 + r'''
 try { Wait-Process -Id $ParentPid -Timeout 90 -ErrorAction SilentlyContinue } catch {}
 Start-Sleep -Milliseconds 1000
 $errMsg = ""
 try {
     $git = Get-Command git.exe -ErrorAction SilentlyContinue
     if (-not $git) { throw "Khong tim thay git.exe de cap nhat ma nguon" }
+    $savedConfigs = @(Backup-AutoTTConfig)
     Push-Location $AppDir
     try {
+        $ErrorActionPreference = 'Continue'
         $out = & $git.Source pull --ff-only 2>&1
         if ($LASTEXITCODE -ne 0) { throw ("git pull that bai: " + (($out | Out-String).Trim())) }
-    } finally { Pop-Location }
+    } finally {
+        $ErrorActionPreference = 'Stop'
+        Pop-Location
+    }
     $venvPy = Join-Path $AppDir '.venv\Scripts\python.exe'
     if (Test-Path -LiteralPath $venvPy) {
-        & $venvPy -m pip install --no-input --no-cache-dir --disable-pip-version-check -r (Join-Path $AppDir 'requirements.txt') 2>&1 | Out-Null
+        & $venvPy -m pip install --no-input --no-cache-dir --disable-pip-version-check -r (Join-Path $AppDir 'requirements.txt') | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Khong cap nhat duoc thu vien Python (exit $LASTEXITCODE)" }
     }
 } catch {
     $errMsg = $_.Exception.Message
@@ -350,6 +409,7 @@ try {
         [System.Windows.MessageBox]::Show("Cap nhat AutoTT that bai:`n`n$errMsg`n`nTool se khoi dong lai phien ban cu.", "AutoTT Update") | Out-Null
     } catch {}
 }
+Restore-AutoTTConfig
 $venvPyw = Join-Path $AppDir '.venv\Scripts\pythonw.exe'
 if (Test-Path -LiteralPath $venvPyw) {
     Start-Process -FilePath $venvPyw -ArgumentList 'main.py' -WorkingDirectory $AppDir

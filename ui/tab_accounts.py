@@ -400,6 +400,7 @@ class GpmImportDialog(QDialog):
 
 class TabAccounts(QWidget):
     accounts_updated_signal = Signal()
+    GROUP_COLUMN = 15
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -602,6 +603,7 @@ class TabAccounts(QWidget):
             "GPM",
             "View 7D",
             "Auto đổi YT",
+            "Nhóm",
         ]
         tbl = QTableWidget(0, len(headers))
         tbl.setHorizontalHeaderLabels(headers)
@@ -648,8 +650,12 @@ class TabAccounts(QWidget):
         tbl.setColumnWidth(13, 76)
         h.setSectionResizeMode(14, QHeaderView.Interactive)
         tbl.setColumnWidth(14, 105)
+        h.setSectionResizeMode(self.GROUP_COLUMN, QHeaderView.Interactive)
+        tbl.setColumnWidth(self.GROUP_COLUMN, 66)
         h.moveSection(13, 10)
         h.moveSection(14, 11)
+        h.moveSection(h.visualIndex(7), 11)
+        h.moveSection(h.visualIndex(self.GROUP_COLUMN), 2)
         return tbl
 
     def _on_bg_avatar_ready(self, ch_id: int, saved_path: str):
@@ -735,6 +741,12 @@ class TabAccounts(QWidget):
                 it_note.setTextAlignment(Qt.AlignCenter)
                 it_note.setToolTip(f"GPM ID: {acc.get('gpm_id')}\nGhi chú: {acc.get('phone_note') or '-'}")
                 tbl.setItem(r, 1, it_note)
+
+                group = acc.get("render_group") or "T1"
+                group_item = SortableTableItem(group, sort_key=natural_sort_key(group))
+                group_item.setTextAlignment(Qt.AlignCenter)
+                group_item.setToolTip(f"{group} · Chuột phải để gán nhóm")
+                tbl.setItem(r, self.GROUP_COLUMN, group_item)
 
                 pinned = (acc.get("pinned_vpn_slug") or "").strip()
                 cc = (acc.get("group_country_code") or acc.get("country_code") or "US").upper()
@@ -1050,6 +1062,75 @@ class TabAccounts(QWidget):
             db_manager.set_accounts_pinned_vpn([int(acc["id"])], clean)
             self.reload_all_data()
 
+    def _group_targets(self, table: QTableWidget, row: int) -> list[int]:
+        if table.item(row, 0).checkState() == Qt.Checked:
+            rows = [index for index in range(table.rowCount()) if table.item(index, 0).checkState() == Qt.Checked]
+        else:
+            rows = [index.row() for index in table.selectionModel().selectedRows()]
+            if row not in rows:
+                rows = [row]
+        return [int(table.item(index, 0).data(Qt.UserRole)["id"]) for index in rows]
+
+    def _add_group_menu(self, menu: QMenu, table: QTableWidget, row: int):
+        targets = self._group_targets(table, row)
+        groups = db_manager.list_render_groups()
+        current = table.item(row, self.GROUP_COLUMN).text()
+        submenu = menu.addMenu(f"Gán nhóm ({len(targets)} nick)")
+        for name in groups:
+            action = submenu.addAction(name.replace("&", "&&"))
+            if len(targets) == 1 and name == current:
+                action.setCheckable(True)
+                action.setChecked(True)
+            action.triggered.connect(lambda checked=False, group=name: self._change_group("assign", targets, group))
+        submenu.addSeparator()
+        create = submenu.addAction("Thêm nhóm và gán…")
+        create.triggered.connect(lambda: self._change_group("create", targets))
+        for operation, title in (("rename", "Đổi tên nhóm"), ("delete", "Xóa nhóm")):
+            choices = submenu.addMenu(title)
+            choices.setEnabled(len(groups) > 1)
+            for name in groups:
+                if name != "T1":
+                    action = choices.addAction(name.replace("&", "&&"))
+                    action.triggered.connect(lambda checked=False, mode=operation, group=name: self._change_group(mode, targets, group))
+
+    def _change_group(self, operation: str, targets: list[int], name: str = ""):
+        if getattr(self.window(), "_has_active_jobs", lambda: False)():
+            QMessageBox.warning(self, "Đang chạy phiên", "Hãy dừng hoặc chờ phiên Render và Đăng hoàn tất trước khi sửa nhóm.")
+            return
+        checked = {account["id"] for account in self._get_checked_accounts()}
+        try:
+            if operation == "create":
+                value, accepted = QInputDialog.getText(self, "Thêm nhóm và gán", f"Tên nhóm cho {len(targets)} nick (ví dụ T2):")
+                if not accepted:
+                    return
+                name = db_manager.create_render_group(value)
+            if operation in ("assign", "create"):
+                db_manager.assign_render_group(targets, name)
+            elif operation == "rename":
+                value, accepted = QInputDialog.getText(self, "Đổi tên nhóm", "Tên nhóm mới:", text=name)
+                if not accepted:
+                    return
+                db_manager.rename_render_group(name, value)
+            elif operation == "delete":
+                answer = QMessageBox.question(
+                    self, "Xóa nhóm", f"Xóa nhóm “{name}” và tiến độ phiên đã lưu của nhóm này?\n"
+                    "Tất cả nick trong nhóm sẽ chuyển về T1, không bị xóa.",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    return
+                db_manager.delete_render_group(name)
+        except Exception as exc:
+            QMessageBox.warning(self, "Không cập nhật được nhóm", str(exc))
+            return
+        self.reload_all_data()
+        table = self._current_table()
+        for row in range(table.rowCount()):
+            item = table.item(row, 0)
+            if item.data(Qt.UserRole)["id"] in checked:
+                item.setCheckState(Qt.Checked)
+        self.accounts_updated_signal.emit()
+
     def on_context_menu(self, pos, tbl: QTableWidget, is_operating: bool):
         row = tbl.rowAt(pos.y())
         if row < 0 or not tbl.item(row, 0):
@@ -1061,6 +1142,8 @@ class TabAccounts(QWidget):
 
         act_edit_full = menu.addAction("✏️ Sửa Kênh / Nick (Chuẩn v32 Pro)...")
         act_edit_full.triggered.connect(lambda: self._open_v32_account_editor(acc))
+
+        self._add_group_menu(menu, tbl, row)
 
         act_swap = menu.addAction("🔄 Đổi / Gắn Link Kênh YouTube...")
         act_swap.triggered.connect(lambda: self.open_swap_youtube_dialog(acc))

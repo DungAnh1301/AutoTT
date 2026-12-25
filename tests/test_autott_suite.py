@@ -469,6 +469,7 @@ class TestAutoTTPostAudit(unittest.TestCase):
                 db.release_owner_lock()
 
     def test_18_tab_render_and_upload_share_config_and_allow_zero_days(self):
+        from unittest.mock import patch
         from PySide6.QtWidgets import QApplication
         from config.settings import UPLOAD_CFG_FILE
         import ui.tab_render as tr_mod
@@ -478,13 +479,17 @@ class TestAutoTTPostAudit(unittest.TestCase):
         self.assertEqual(tu_mod.UPLOAD_CFG_FILE, UPLOAD_CFG_FILE)
 
         _app = QApplication.instance() or QApplication([])
-        tab = tr_mod.TabRender()
-        self.assertEqual(tab.spin_up_days.minimum(), 0)
-        tab.spin_up_days.setValue(0)
-        self.assertEqual(tab.spin_up_days.value(), 0)
-        tab.close()
-        tab.deleteLater()
-        _app.processEvents()
+        with tempfile.TemporaryDirectory() as folder:
+            config_path = Path(folder) / "upload_config.json"
+            with patch.object(tr_mod, "UPLOAD_CFG_FILE", config_path):
+                tab = tr_mod.TabRender()
+                self.assertEqual(tab.spin_up_days.minimum(), 0)
+                tab.spin_up_days.setValue(0)
+                self.assertEqual(tab.spin_up_days.value(), 0)
+                self.assertEqual(json.loads(config_path.read_text(encoding="utf-8"))["schedule_days"], 0)
+                tab.close()
+                tab.deleteLater()
+                _app.processEvents()
 
     def test_19_timezone_schedule_preserves_yesterday_date(self):
         from datetime import datetime, timedelta

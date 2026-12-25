@@ -16,11 +16,12 @@ import shutil
 import subprocess
 import threading
 import time
+from contextlib import ExitStack
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -44,7 +45,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config.settings import BASE_DIR, DEFAULT_GPM_URL, OUTPUTS_DIR, UPLOAD_CFG_FILE, load_app_settings
+from config.settings import (
+    BASE_DIR, DEFAULT_GPM_URL, OUTPUTS_DIR, UPLOAD_CFG_FILE, load_app_settings,
+    load_upload_config, save_upload_config,
+)
 from core.safe_file_io import is_local_storage_error, safe_atomic_write_json
 from core.telegram_notifier import telegram_notifier
 from core.uploader import gpm_runtime as v32_gpm
@@ -188,6 +192,9 @@ class MercedesUploadWorker(QThread):
             if not success and not self._is_stopped:
                 smart_logger.emit(f"⚠️ [VPN] Lần 1 chưa thông ({msg}). Thử lại lần 2 sau 2s...")
                 time.sleep(2.0)
+                if self._is_stopped:
+                    self.task_done.emit(False, "🛑 Đã hủy.", self.slot_idx, self.target_item)
+                    return
                 success, msg = v32_vpn.start_vpn_stage(
                     self.ma_note,
                     self.vpn_choice,
@@ -203,6 +210,8 @@ class MercedesUploadWorker(QThread):
                 return
 
             proxy_arg = msg if (isinstance(msg, str) and "127.0.0.1:" in msg) else None
+            if not self._is_stopped:
+                time.sleep(2.0)
             if self._is_stopped:
                 try:
                     smart_logger.emit(f"🔌 [VPN] Đang ngắt ExpressVPN & khôi phục IP gốc cho {self.ma_note}...")
@@ -211,9 +220,6 @@ class MercedesUploadWorker(QThread):
                     pass
                 self.task_done.emit(False, "🛑 Đã hủy.", self.slot_idx, self.target_item)
                 return
-
-            # Giãn cách 2s để card mạng ảo ổn định trước khi mở GPM
-            time.sleep(2.0)
 
             # --- GIAI ĐOẠN 2: MỞ GPM ---
             from core.gpm_service import gpm_service, auto_detect_gpm_url
@@ -230,6 +236,10 @@ class MercedesUploadWorker(QThread):
                     except Exception:
                         pass
 
+            if self._is_stopped:
+                v32_vpn.disconnect_vpn(self.vpn_choice, smart_logger, thread_id=self.slot_idx)
+                self.task_done.emit(False, "🛑 Đã hủy.", self.slot_idx, self.target_item)
+                return
             smart_logger.emit(f"🚀 [GPM] Đang mở profile {self.ma_note} (Ô {self.slot_idx}/{self.total_slots})...")
             ok, browser_data = v32_gpm.open_gpm_profile(
                 self.ma_note,
@@ -261,7 +271,7 @@ class MercedesUploadWorker(QThread):
 
             # --- GIAI ĐOẠN 3: UPLOAD TIKTOK STUDIO TURBO ---
             actual_video_path = self.folder_path
-            if os.path.isdir(self.folder_path):
+            if not self.target_item.get("render_session_id") and os.path.isdir(self.folder_path):
                 has_root_media = any(f.lower().endswith(".mp4") for f in os.listdir(self.folder_path))
                 if not has_root_media:
                     for item in sorted(os.listdir(self.folder_path)):
@@ -273,6 +283,9 @@ class MercedesUploadWorker(QThread):
 
             result = False
             try:
+                if self._is_stopped:
+                    self.task_done.emit(False, "🛑 Đã hủy.", self.slot_idx, self.target_item)
+                    return
                 smart_logger.emit("🏁 [UPLOAD] Bắt đầu TikTok Studio Turbo...")
                 from core.uploader import tiktok_studio as v32_turbo
                 result = v32_turbo.start_upload_process(
@@ -337,15 +350,29 @@ class MercedesUploadWorker(QThread):
 class TabUpload(QWidget):
     """Tab Đăng TikTok Studio — Thiết kế gọn, chữ ngắn, không che chữ."""
     account_uploaded_signal = Signal(str)
+    upload_config_changed_signal = Signal()
+    session_changed_signal = Signal()
+    session_stopped_signal = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.all_folders: List[Dict[str, Any]] = []
         self.workers: Dict[int, MercedesUploadWorker] = {}
         self._retired_workers = set()
+        self._cleanup_thread = None
+        self._cleanup_timer = QTimer(self)
+        self._cleanup_timer.setInterval(150)
+        self._cleanup_timer.timeout.connect(self._check_cleanup)
         self.active_regions: Dict[int, str] = {}
         self.is_running_batch = False
         self._is_pipeline_upload_batch = False
+        self.session_busy = False
+        self._session_id = 0
+        self._session_started_ns = 0
+        self._session_accounts = {}
+        self._session_folders = {}
+        self._producer_scan_pending = False
+        self._producer_generation = 0
         self._batch_started_tele = False
         self._batch_started_ts: Optional[float] = None
         self._batch_done_count: int = 0
@@ -365,14 +392,33 @@ class TabUpload(QWidget):
         self.load_settings()
         self.scan_outputs()
 
-    def _retire_worker(self, w: MercedesUploadWorker):
-        if not w:
+    def _retire_worker(self, worker: MercedesUploadWorker):
+        if not worker or not worker.isRunning():
             return
-        self._retired_workers.add(w)
-        try:
-            w.finished.connect(lambda _w=w: self._retired_workers.discard(_w))
-        except Exception:
-            pass
+        self._retired_workers.add(worker)
+        worker.finished.connect(lambda: self._retired_workers.discard(worker))
+        if not worker.isRunning():
+            self._retired_workers.discard(worker)
+
+    @property
+    def cleanup_busy(self):
+        return self._cleanup_thread is not None
+
+    def _start_cleanup(self, cleanup):
+        self._cleanup_thread = threading.Thread(target=cleanup, daemon=True)
+        self._cleanup_thread.start()
+        self.btn_start.setEnabled(False)
+        self._cleanup_timer.start()
+
+    def _check_cleanup(self):
+        if not self.cleanup_busy or self._cleanup_thread.is_alive():
+            return
+        if any(worker.isRunning() for worker in tuple(self._retired_workers)):
+            return
+        self._cleanup_timer.stop()
+        self._cleanup_thread = None
+        self.btn_start.setEnabled(not self.is_running_batch and not self.session_busy)
+        self.session_changed_signal.emit()
 
     def init_ui(self):
         root = QVBoxLayout(self)
@@ -472,7 +518,6 @@ class TabUpload(QWidget):
         row1.addWidget(QLabel("Lịch:"))
         self.spin_days = QSpinBox()
         self.spin_days.setRange(0, 10)
-        self.spin_days.setValue(0)
         self.spin_days.setSpecialValueText("Ngay")
         self.spin_days.setToolTip("Ngay (0) = Đăng ngay lập tức từng Part (không hẹn giờ, không chia ngày); 1..10 = Chia lịch N ngày")
         self.spin_days.setButtonSymbols(QAbstractSpinBox.NoButtons)
@@ -686,7 +731,8 @@ class TabUpload(QWidget):
             v32_gpm.set_hide_desktop2(is_hide)
         except Exception:
             pass
-        self.save_settings()
+        if live_move:
+            self.save_settings()
         if live_move and os.name == "nt":
             target_d = 2 if is_hide else 1
             def _move_now():
@@ -704,7 +750,7 @@ class TabUpload(QWidget):
             pass
         self.save_settings()
 
-    def _on_vpn_choice_changed(self, text: str):
+    def _on_vpn_choice_changed(self, text: str, *, persist: bool = True):
         t_low = (text or "").lower()
         if "cli" in t_low:
             self.spin_parallel.blockSignals(True)
@@ -713,13 +759,15 @@ class TabUpload(QWidget):
             self.spin_parallel.blockSignals(False)
             self.lbl_parallel.setVisible(False)
             self.spin_parallel.setVisible(False)
-            threading.Thread(target=v32_vpn.stop_all_proxies, daemon=True).start()
+            if persist or getattr(self, "_saved_upload", {}).get("vpn_choice", text) != text:
+                threading.Thread(target=v32_vpn.stop_all_proxies, daemon=True).start()
         else:
             self.spin_parallel.setEnabled(True)
             self.lbl_parallel.setVisible(True)
             self.spin_parallel.setVisible(True)
         self._refresh_status_badges()
-        self.save_settings()
+        if persist:
+            self.save_settings()
 
     def browse_custom_folder(self):
         d = QFileDialog.getExistingDirectory(self, "Chọn thư mục Kho Outputs", self.custom_outdir)
@@ -825,7 +873,7 @@ class TabUpload(QWidget):
         self._scan_done_processed = False
 
         outdir = self.custom_outdir
-        if not silent_log and not getattr(self, "producer_active", False) and not getattr(self, "is_running_batch", False):
+        if not silent_log and not self.session_busy and not getattr(self, "producer_active", False) and not getattr(self, "is_running_batch", False):
             # Quét kho thủ công khi đang nghỉ -> trả về chế độ quét thư mục thuần
             self.producer_planned_accounts = []
             self.producer_lot_label = ""
@@ -834,6 +882,11 @@ class TabUpload(QWidget):
         planned_snapshot = list(getattr(self, "producer_planned_accounts", []) or [])
         cur_rend_snapshot = str(getattr(self, "_current_rendering_note", "") or "").strip().upper()
         producer_active_snap = bool(getattr(self, "producer_active", False))
+        session_id = self._session_id
+        session_started_ns = self._session_started_ns
+        session_accounts = dict(self._session_accounts)
+        session_folders = dict(self._session_folders)
+        generation = self._producer_generation
 
         class _ScanWorker(QThread):
             done_sig = Signal(list)
@@ -847,7 +900,10 @@ class TabUpload(QWidget):
 
                 acc_by_note: Dict[str, Dict[str, Any]] = {}
                 groups_map: Dict[int, Dict[str, Any]] = {}
+                done_ids = set()
                 try:
+                    if session_id:
+                        done_ids = db_manager.get_render_session_done_ids(session_id)
                     groups_map = {g["id"]: g for g in db_manager.get_all_source_groups()}
                     for a in db_manager.get_all_tiktok_accounts():
                         for key_f in ("phone_note", "gpm_note"):
@@ -877,6 +933,12 @@ class TabUpload(QWidget):
                             roots_to_scan.append(sp)
                 roots_to_scan.append(base)
 
+                def _safe_mtime(directory: Path) -> float:
+                    try:
+                        return directory.stat().st_mtime
+                    except OSError:
+                        return 0.0
+
                 seen_paths = set()
                 for root_dir in roots_to_scan:
                     for entry in sorted(root_dir.iterdir()):
@@ -892,6 +954,17 @@ class TabUpload(QWidget):
 
                         folder_note = entry.name.strip()
                         target_dir = entry
+                        session_account = session_accounts.get(folder_note.upper())
+                        requested = None
+                        if session_id:
+                            if not session_account or session_account["id"] in done_ids:
+                                continue
+                            requested = session_folders.get(session_account["id"])
+                            if not requested or requested.parent != entry.resolve():
+                                continue
+                            current_account = acc_by_note.get(folder_note.upper())
+                            if current_account and current_account.get("id") != session_account["id"]:
+                                continue
 
                         def _scan_dir_media(d_check: Path):
                             if (d_check / "uploaded.txt").exists():
@@ -916,19 +989,16 @@ class TabUpload(QWidget):
                                 return p_files, "photo"
                             return [], "video"
 
-                        media_files, detected_post_type = _scan_dir_media(entry)
+                        media_files, detected_post_type = ([], "video") if requested else _scan_dir_media(entry)
                         if not media_files:
-                            def _safe_mtime(p_dir: Path) -> float:
-                                try:
-                                    return p_dir.stat().st_mtime
-                                except Exception:
-                                    return 0.0
-                            subs = sorted(
+                            subs = [requested] if requested else sorted(
                                 [d for d in entry.iterdir() if d.is_dir() and "del_output" not in d.name.lower()],
                                 key=_safe_mtime,
                                 reverse=True,
                             )
                             for s in subs:
+                                if not s.is_dir() or (s / "uploaded.txt").exists():
+                                    continue
                                 # Bỏ qua ngay subfolder có render_state = failed/cancelled để không chặn lô hợp lệ khác
                                 st_sub = s / "render_state.json"
                                 if st_sub.is_file():
@@ -961,7 +1031,7 @@ class TabUpload(QWidget):
                             continue
                         seen_paths.add(norm_target)
 
-                        acc_info = acc_by_note.get(folder_note.upper(), {})
+                        acc_info = acc_by_note.get(folder_note.upper()) or session_account or {}
                         gpm_code = (acc_info.get("gpm_note") or "").strip() or folder_note
                         tt_url = (acc_info.get("tiktok_url") or "").strip()
                         grp_obj = groups_map.get(acc_info.get("source_group_id"), {}) if acc_info else {}
@@ -1023,6 +1093,12 @@ class TabUpload(QWidget):
                             for d_chk in (target_dir, entry):
                                 p_chk = d_chk / fname
                                 if p_chk.exists():
+                                    if session_account and session_account.get("render_session_retry"):
+                                        try:
+                                            if p_chk.stat().st_mtime_ns <= session_started_ns:
+                                                continue
+                                        except OSError:
+                                            pass
                                     return p_chk
                             return None
 
@@ -1065,6 +1141,7 @@ class TabUpload(QWidget):
 
                         folders.append({
                             "account_id": int(acc_info.get("id") or 10**9),
+                            "render_session_id": session_id,
                             "name": gpm_code,
                             "folder_name": folder_note,
                             "post_type": detected_post_type,
@@ -1113,11 +1190,14 @@ class TabUpload(QWidget):
                         seen_note_keys.add(p_key)
 
                         acc_full = acc_by_note.get(p_key) or p_acc
+                        if session_id and acc_full.get("id") != p_acc["id"]:
+                            acc_full = p_acc
                         note_dir = base / p_note
-                        uploaded_today = str(acc_full.get("last_uploaded_date") or "").strip() == today_str
-                        done_time_str = today_str if uploaded_today else ""
+                        uploaded_today = (p_acc["id"] in done_ids if session_id else
+                                          str(acc_full.get("last_uploaded_date") or "").strip() == today_str)
+                        done_time_str = "Phiên này" if session_id else today_str
                         nk_path = note_dir / "NHAT_KY_DANG_VIDEO.txt"
-                        if not uploaded_today and nk_path.is_file():
+                        if not session_id and not uploaded_today and nk_path.is_file():
                             try:
                                 tail_ln = nk_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-10:]
                                 for ln in reversed(tail_ln):
@@ -1141,6 +1221,7 @@ class TabUpload(QWidget):
 
                         folders.append({
                             "account_id": int(acc_full.get("id") or 10**9),
+                            "render_session_id": session_id,
                             "planned_idx": p_idx,
                             "planned_placeholder": True,
                             "name": p_note,
@@ -1160,8 +1241,8 @@ class TabUpload(QWidget):
                             "done": uploaded_today,
                             "done_seq": float(p_idx) if uploaded_today else 0.0,
                             "done_at": done_time_str or today_str if uploaded_today else "",
-                            "done_short_dur": "Hôm nay" if uploaded_today else "",
-                            "done_duration": "Đã đăng trong hôm nay" if uploaded_today else "",
+                            "done_short_dur": ("Phiên này" if session_id else "Hôm nay") if uploaded_today else "",
+                            "done_duration": ("Đã đăng trong phiên" if session_id else "Đã đăng trong hôm nay") if uploaded_today else "",
                             "in_progress": False,
                             "is_rendering": is_cur_rend,
                             "waiting_render": (not uploaded_today) and (not is_cur_rend),
@@ -1180,14 +1261,26 @@ class TabUpload(QWidget):
         def _on_scanned(folders: List[Dict[str, Any]], _w=None):
             if _w is not None and getattr(self, "_scan_worker", None) is not _w:
                 return
+            if generation != self._producer_generation:
+                return
             self._scan_done_processed = True
-            prev_by_name = {x.get("name"): x for x in getattr(self, "all_folders", []) if x.get("name")}
+
+            def _row_key(row):
+                if row.get("render_session_id"):
+                    return row["render_session_id"], row["account_id"]
+                return row.get("name")
+
+            prev_by_name = {_row_key(row): row for row in self.all_folders
+                            if (row.get("render_session_id") or 0) == session_id}
             seen_names = set()
             for index, f in enumerate(folders):
-                nm = f.get("name")
+                nm = _row_key(f)
                 seen_names.add(nm)
                 prev = prev_by_name.get(nm)
                 if prev:
+                    if session_id and (prev.get("session_terminal") or prev.get("done") or prev.get("in_progress")):
+                        folders[index] = prev
+                        continue
                     if prev.get("in_progress"):
                         if prev.get("path") != f.get("path"):
                             folders[index] = prev
@@ -1210,7 +1303,7 @@ class TabUpload(QWidget):
 
             # Luôn giữ lại các kênh đã đăng xong trong ca hiện tại ở cuối bảng (mờ đi) giống v32 Pro
             for nm, prev in prev_by_name.items():
-                if nm not in seen_names and prev.get("done"):
+                if nm not in seen_names and (prev.get("done") or (session_id and (prev.get("in_progress") or prev.get("session_terminal")))):
                     folders.append(prev)
 
             self.all_folders = folders
@@ -1586,11 +1679,38 @@ class TabUpload(QWidget):
 
     def _is_allowed_by_producer_scope(self, item: Dict[str, Any]) -> bool:
         allowed = getattr(self, "producer_allowed_notes", None)
-        if not allowed:
+        if (item.get("render_session_id") or 0) != self._session_id:
+            return False
+        if self._session_id:
+            account_id = item.get("account_id")
+            if not self.session_busy or self._session_folders.get(account_id) != Path(item["path"]):
+                return False
+        if allowed is None:
             return True
         nm = (item.get("name") or "").strip().upper()
         fn = (item.get("folder_name") or "").strip().upper()
         return (nm in allowed) or (fn in allowed)
+
+    def _can_dispatch(self, item: Dict[str, Any]) -> bool:
+        return (not any(item.get(flag) for flag in (
+                    "done", "in_progress", "waiting_render", "planned_placeholder", "need_login",
+                    "gpm_missing", "error_skipped", "session_terminal"))
+                and (not item.get("is_rendering") or item.get("is_streaming_render"))
+                and self._is_allowed_by_producer_scope(item))
+
+    def _record_session_status(self, item, status):
+        try:
+            recorded = db_manager.mark_render_folder_status(
+                item["render_session_id"], item["account_id"], item["path"], status
+            )
+            if not recorded:
+                self.log(f"⚠️ [{item['name']}] Phiên không nhận thư mục {item['path']} ({status}).")
+        except Exception as exc:
+            recorded = False
+            self.log(f"⚠️ [{item['name']}] Không ghi được trạng thái phiên ({status}): {exc}")
+        if status in ("failed", "done"):
+            self.session_changed_signal.emit()
+        return recorded
 
     def _is_overlapped_pipeline_mode(self) -> bool:
         """Trả về True khi đang chạy chế độ Vừa Xào Vừa Đăng (chỉ gửi thông báo Telegram lúc up thành công)."""
@@ -1630,6 +1750,12 @@ class TabUpload(QWidget):
     def start_stage_1(self, from_producer: bool = False):
         if not isinstance(from_producer, bool):
             from_producer = False
+        if self.cleanup_busy or (self.session_busy and not from_producer):
+            return
+        if not from_producer:
+            flush = getattr(self.window(), "_flush_job_settings", self.save_settings)
+            if not flush():
+                return
         if from_producer:
             self._is_pipeline_upload_batch = True
         elif not getattr(self, "producer_active", False):
@@ -1642,12 +1768,7 @@ class TabUpload(QWidget):
         except Exception:
             pass
 
-        eligible = [
-            x for x in self.all_folders
-            if not x.get("done") and (not x.get("is_rendering") or x.get("is_streaming_render")) and not x.get("waiting_render")
-            and not x.get("need_login") and not x.get("gpm_missing") and not x.get("error_skipped")
-            and self._is_allowed_by_producer_scope(x)
-        ]
+        eligible = [row for row in self.all_folders if self._can_dispatch(row)]
         if not eligible and not self.workers and not getattr(self, "producer_active", False):
             self.log("🏁 Không còn lô video nào chờ đăng.")
             return
@@ -1688,7 +1809,6 @@ class TabUpload(QWidget):
         self.btn_start.setEnabled(False)
         self.btn_stop.setEnabled(True)
         self._last_log_ts = None
-        self.save_settings()
 
         try:
             v32_vpn.reset_daily_weights(self.log)
@@ -1730,12 +1850,7 @@ class TabUpload(QWidget):
         free_slots = [s for s in range(1, max_slots + 1) if s not in self.workers]
         for slot_idx in free_slots:
             busy_regions = set(self.active_regions.values())
-            pending = [
-                x for x in self.all_folders
-                if not x.get("done") and not x.get("in_progress") and (not x.get("is_rendering") or x.get("is_streaming_render")) and not x.get("waiting_render")
-                and not x.get("need_login") and not x.get("gpm_missing") and not x.get("error_skipped")
-                and self._is_allowed_by_producer_scope(x)
-            ]
+            pending = [row for row in self.all_folders if self._can_dispatch(row)]
 
             target = None
             chosen_region = None
@@ -1773,6 +1888,13 @@ class TabUpload(QWidget):
             if not target:
                 break
 
+            if target.get("render_session_id"):
+                if not self._record_session_status(target, "uploading"):
+                    target.update(session_terminal=True, error_skipped=True, is_rendering=False,
+                                  error_reason="Không xác nhận được thư mục của phiên")
+                    QTimer.singleShot(0, self._dispatch_workers)
+                    continue
+            target["producer_generation"] = self._producer_generation
             target["in_progress"] = True
             target["slot_idx"] = slot_idx
             if chosen_region:
@@ -1805,14 +1927,8 @@ class TabUpload(QWidget):
         self.render_page()
 
         if not self.workers:
-            rem = [
-                x for x in self.all_folders
-                if not x.get("done") and not x.get("is_rendering")
-                and not x.get("need_login") and not x.get("gpm_missing") and not x.get("error_skipped")
-                and self._is_allowed_by_producer_scope(x)
-            ]
-            if not rem:
-                if getattr(self, "producer_active", False):
+            if not any(self._can_dispatch(row) for row in self.all_folders):
+                if getattr(self, "producer_active", False) or self._producer_scan_pending:
                     if not getattr(self, "_logged_waiting_producer", False):
                         self._logged_waiting_producer = True
                         self.log("⏳ [GỐI ĐẦU] Đang đợi Luồng Xào xuất xong kênh tiếp theo...")
@@ -1828,14 +1944,13 @@ class TabUpload(QWidget):
                 err_cnt = sum(1 for x in self.all_folders if x.get("error_skipped") or x.get("need_login") or x.get("gpm_missing"))
                 self.log(f"🎉 Hoàn tất kho! Xong: {done_cnt} | Treo lại: {err_cnt}")
                 self._log_buffer.flush_now()
-                threading.Thread(
-                    target=lambda: (
+                self._start_cleanup(
+                    lambda: (
                         v32_gpm.close_all_active_profiles(None, api_url),
                         v32_vpn.stop_all_proxies(),
                         v32_vpn.restore_expressvpn_split_on_exit(),
-                    ),
-                    daemon=True,
-                ).start()
+                    )
+                )
                 if self._batch_started_tele:
                     self._batch_started_tele = False
                     if not suppress_batch_tele:
@@ -1854,6 +1969,7 @@ class TabUpload(QWidget):
                 self._batch_done_count = 0
                 self._batch_accumulated_sec = 0.0
                 self._batch_started_ts = None
+                self._release_producer_session()
         else:
             self._logged_waiting_producer = False
 
@@ -1908,25 +2024,67 @@ class TabUpload(QWidget):
         if self.is_running_batch and self.workers:
             return
 
-        def _after_ensure_scan():
-            if not getattr(self, "producer_active", False):
-                return
-            if self.is_running_batch and self.workers:
-                return
-            has_ready_item = any(
-                not it.get("planned_placeholder")
-                and not it.get("done")
-                and not it.get("is_rendering")
-                and not it.get("need_login")
-                and not it.get("gpm_missing")
-                and not it.get("error_skipped")
-                for it in self.all_folders
-            )
-            if has_ready_item:
-                self.log("📦 [HÀNG ĐỢI ĐẦY] Đã quét lại kho và tự bắt đầu đăng các kênh thành phẩm...")
-                self.start_stage_1(from_producer=True)
+        self._scan_producer_queue()
 
-        self.scan_outputs(on_done_callback=_after_ensure_scan, silent_log=True)
+    def _release_producer_session(self):
+        if not self.session_busy:
+            return
+        self.session_busy = False
+        self._session_id = 0
+        self._session_accounts.clear()
+        self._session_folders.clear()
+        self.producer_planned_accounts = []
+        self.producer_allowed_notes = None
+        self._is_pipeline_upload_batch = False
+        self.btn_start.setEnabled(not self.cleanup_busy)
+        self.btn_stop.setEnabled(False)
+        self.session_changed_signal.emit()
+
+    def _scan_producer_queue(self):
+        if self._producer_scan_pending:
+            self.scan_outputs(silent_log=True)
+            return
+        generation = self._producer_generation
+        self._producer_scan_pending = True
+
+        def _after_scan():
+            if generation != self._producer_generation:
+                return
+            self._producer_scan_pending = False
+            if self.session_busy:
+                for row in self.all_folders:
+                    if (not row.get("session_terminal") and not row.get("done") and not row.get("in_progress")
+                            and any(row.get(flag) for flag in ("need_login", "gpm_missing", "error_skipped"))
+                            and self._is_allowed_by_producer_scope(row)):
+                        row["session_terminal"] = True
+                        self._record_session_status(row, "failed")
+            if self.is_running_batch:
+                self._dispatch_workers()
+            elif any(self._can_dispatch(row) for row in self.all_folders):
+                self.start_stage_1(from_producer=True)
+            elif not self.producer_active:
+                self._release_producer_session()
+
+        self.scan_outputs(on_done_callback=_after_scan, silent_log=True)
+
+    def _accept_producer_folder(self, note: str, folder: str) -> bool:
+        if not getattr(self, "producer_active", False):
+            return False
+        key = str(note or "").strip().upper()
+        if self.producer_allowed_notes is not None and key not in self.producer_allowed_notes:
+            return False
+        if not self._session_id:
+            return True
+        account = self._session_accounts.get(key)
+        if not account or not folder:
+            return False
+        target = Path(folder).resolve()
+        if target.parent.name.strip().upper() != key or not target.is_relative_to(Path(self.custom_outdir).resolve()):
+            return False
+        saved_folder = account.get("render_session_folder")
+        if saved_folder and target != Path(saved_folder).resolve():
+            return False
+        return self._session_folders.setdefault(account["id"], target) == target
 
     def set_producer_active(
         self,
@@ -1938,30 +2096,36 @@ class TabUpload(QWidget):
         """Được TabRender gọi khi bắt đầu / kết thúc Đăng kèm Xào."""
         self.producer_active = bool(active)
         if active:
+            self._producer_generation += 1
+            self._producer_scan_pending = False
             self._is_pipeline_upload_batch = True
             self._sync_producer_outdir()
+            self.producer_allowed_notes = None
             if allowed_notes is not None:
                 self.producer_allowed_notes = {str(n).strip().upper() for n in allowed_notes if str(n).strip()}
+            planned = [dict(account) for account in planned_accounts or []]
+            self._session_id = next((account["render_session_id"] for account in planned
+                                     if account.get("render_session_id")), 0)
+            self.session_busy = bool(self._session_id)
+            self._session_started_ns = time.time_ns()
+            self._session_folders.clear()
+            self._session_accounts.clear()
+            if self.session_busy:
+                for account in planned:
+                    key = (account.get("gpm_note") or account.get("phone_note") or "").strip().upper()
+                    if key and account.get("id") and account.get("render_session_id") == self._session_id:
+                        if self.producer_allowed_notes is None or key in self.producer_allowed_notes:
+                            self._session_accounts[key] = account
+                planned = list(self._session_accounts.values())
+                self.all_folders = []
+                self._batch_paused_midway = False
+                self.btn_start.setEnabled(False)
+                self.btn_stop.setEnabled(True)
             if planned_accounts is not None:
-                self.producer_planned_accounts = [dict(a) for a in planned_accounts]
+                self.producer_planned_accounts = planned
                 self.producer_lot_label = str(lot_label or "").strip()
                 self._current_rendering_note = ""
-                # Chuẩn v32_pro: Quét ngay và tự kích hoạt Đăng nếu kho đã sẵn hàng READY (chống deadlock backpressure!)
-                def _after_producer_init_scan():
-                    if not self.producer_active or self.is_running_batch:
-                        return
-                    has_ready_item = any(
-                        not it.get("planned_placeholder")
-                        and not it.get("done")
-                        and not it.get("is_rendering")
-                        and not it.get("need_login")
-                        and not it.get("gpm_missing")
-                        and not it.get("error_skipped")
-                        for it in self.all_folders
-                    )
-                    if has_ready_item:
-                        self.start_stage_1(from_producer=True)
-                self.scan_outputs(on_done_callback=_after_producer_init_scan, silent_log=True)
+                self._scan_producer_queue()
         else:
             self._current_rendering_note = ""
             # Chuyển các mục đang gắn cờ Đang xào của placeholder về Chờ xào nếu bị dừng giữa chừng
@@ -1973,11 +2137,13 @@ class TabUpload(QWidget):
                     changed = True
             if changed:
                 self.render_page()
-            if self.is_running_batch:
-                self.scan_outputs(on_done_callback=self._dispatch_workers, silent_log=True)
+            if self.session_busy or self.is_running_batch:
+                self._scan_producer_queue()
 
-    def notify_producer_channel_started(self, note: str = ""):
+    def notify_producer_channel_started(self, note: str = "", folder: str = ""):
         """Được TabRender gọi ngay khi bắt đầu xào 1 kênh để TabUpload cập nhật trạng thái Đang xào tức thì."""
+        if not self._accept_producer_folder(note, folder):
+            return
         key = str(note or "").strip().upper()
         self._current_rendering_note = key
         if not key:
@@ -1999,27 +2165,20 @@ class TabUpload(QWidget):
         if changed:
             self.render_page()
         # 🚀 GỐI ĐẦU: Ngay khi GPU bắt đầu render Part 1 của kênh -> lập tức quét & mở VPN + Chrome GPM canh sẵn!
-        if getattr(self, "producer_active", False):
-            def _after_start_scan():
-                if not self.is_running_batch:
-                    self.start_stage_1(from_producer=True)
-                else:
-                    self._dispatch_workers()
-            self.scan_outputs(on_done_callback=_after_start_scan, silent_log=True)
+        self._scan_producer_queue()
 
-    def notify_producer_channel_ready(self, note: str = ""):
+    def notify_producer_channel_ready(self, note: str = "", folder: str = ""):
         """Được TabRender gọi ngay khi 1 kênh vừa xào xong để TabUpload quét & bốc đi đăng ngay."""
-        if note and getattr(self, "producer_allowed_notes", None) is not None:
-            self.producer_allowed_notes.add(str(note).strip().upper())
-
-        def _after_scan():
-            if not self.is_running_batch:
-                self.start_stage_1(from_producer=True)
-            else:
-                self._dispatch_workers()
-        self.scan_outputs(on_done_callback=_after_scan, silent_log=True)
+        if self._accept_producer_folder(note, folder):
+            self._scan_producer_queue()
 
     def stop_upload(self):
+        if self.cleanup_busy:
+            return
+        stopped_session = self.session_busy
+        self._producer_generation += 1
+        self._producer_scan_pending = False
+        self.producer_active = False
         self.is_running_batch = False
         self.producer_allowed_notes = None
         self._is_pipeline_upload_batch = False
@@ -2055,7 +2214,7 @@ class TabUpload(QWidget):
             except Exception:
                 pass
 
-        threading.Thread(target=_bg_cleanup, daemon=True).start()
+        self._start_cleanup(_bg_cleanup)
 
         for item in self.all_folders:
             if item.get("in_progress"):
@@ -2075,12 +2234,18 @@ class TabUpload(QWidget):
         )
         self._batch_paused_midway = bool(has_done and has_rem)
 
-        self.btn_start.setEnabled(True)
         self.btn_stop.setEnabled(False)
         self._batch_started_tele = False
         self.render_page()
+        if stopped_session:
+            self._release_producer_session()
+            self.session_stopped_signal.emit()
 
     def on_worker_finished(self, success: bool, msg: str, slot_idx: int, target_item: Dict[str, Any]):
+        if "producer_generation" in (target_item or {}) and target_item["producer_generation"] != self._producer_generation:
+            if success and target_item.get("render_session_id"):
+                self._record_session_status(target_item, "done")
+            return
         old_w = self.workers.pop(slot_idx, None)
         if old_w:
             self._retire_worker(old_w)
@@ -2089,7 +2254,8 @@ class TabUpload(QWidget):
         ma_note = (target_item or {}).get("name", "N/A")
         target_path = (target_item or {}).get("path")
         item = next((row for row in self.all_folders
-                     if row.get("name") == ma_note and row.get("path") == target_path), target_item)
+                     if row.get("name") == ma_note and row.get("path") == target_path
+                     and row.get("render_session_id") == (target_item or {}).get("render_session_id")), target_item)
         bind = {}
         if item:
             item["in_progress"] = False
@@ -2210,9 +2376,10 @@ class TabUpload(QWidget):
                 out_base = Path(self.custom_outdir).resolve()
                 p_resolved = p_dir.resolve()
                 note_root = p_resolved.parent
+                session_saved = not item.get("render_session_id") or self._record_session_status(item, "done")
                 # 1. COMMIT COMPLETED VĨNH VIỄN VÀO SQLITE TRƯỚC TIÊN (Chỉ xóa thư mục khi DB đã chốt xong!)
                 db_committed = db_manager.mark_job_completed_by_folder(str(p_resolved), ma_note)
-                if db_committed:
+                if db_committed and session_saved:
                     # 2. CHỈ XÓA ĐÚNG THƯ MỤC VIDEO HIỆN TẠI (p_resolved), TUYỆT ĐỐI KHÔNG rmtree(note_root) LÀM MẤT JOB MỚI!
                     if p_resolved.exists() and p_resolved != out_base:
                         shutil.rmtree(p_resolved, ignore_errors=True)
@@ -2284,6 +2451,9 @@ class TabUpload(QWidget):
             return
         item[flag_key] = True
         item["error_reason"] = reason
+        if item.get("render_session_id"):
+            item.update(session_terminal=True, is_rendering=False)
+            self._record_session_status(item, "failed")
         try:
             with open(os.path.join(item["path"], marker_file), "w", encoding="utf-8") as f:
                 f.write(f"{time.ctime()} | {item['name']} | {reason}\n")
@@ -2304,8 +2474,8 @@ class TabUpload(QWidget):
         except Exception as exc:
             self.log(f"❌ Lỗi xuất file: {exc}")
 
-    def save_settings(self):
-        data = {
+    def _upload_values(self) -> Dict[str, Any]:
+        return {
             "vpn_choice": self.vpn_choice.currentText(),
             "parallel": self.spin_parallel.value(),
             "upload_mode_idx": self.cbo_upload_mode.currentIndex(),
@@ -2315,35 +2485,34 @@ class TabUpload(QWidget):
             "follow_gui": self.chk_follow_gui.isChecked(),
             "custom_outdir": self.custom_outdir,
         }
-        try:
-            UPLOAD_CFG_FILE.parent.mkdir(parents=True, exist_ok=True)
-            UPLOAD_CFG_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+
+    def save_settings(self) -> bool:
+        values = self._upload_values()
+        changes = {key: value for key, value in values.items() if self._saved_upload[key] != value}
+        if not changes:
+            return True
+        if not save_upload_config(changes, UPLOAD_CFG_FILE):
+            self.log("❌ Không lưu được cấu hình đăng. Kiểm tra upload_config.json và quyền ghi thư mục data.")
+            return False
+        self._saved_upload = values
+        self.upload_config_changed_signal.emit()
+        return True
 
     def load_settings(self):
-        if not UPLOAD_CFG_FILE.is_file():
-            self._on_vpn_choice_changed(self.vpn_choice.currentText())
-            self._on_hide_desktop2_changed(live_move=False)
-            return
-        try:
-            data = json.loads(UPLOAD_CFG_FILE.read_text(encoding="utf-8"))
-            for w in (self.vpn_choice, self.spin_parallel, self.cbo_upload_mode, self.spin_days, self.chk_turbo, self.chk_hide_desktop2, self.chk_follow_gui):
-                w.blockSignals(True)
-            idx = self.vpn_choice.findText(data.get("vpn_choice", ""))
-            if idx >= 0:
-                self.vpn_choice.setCurrentIndex(idx)
-            self.spin_parallel.setValue(int(data.get("parallel", 1)))
+        data = load_upload_config(UPLOAD_CFG_FILE)
+        with ExitStack() as blockers:
+            for widget in (self.vpn_choice, self.spin_parallel, self.cbo_upload_mode, self.spin_days,
+                           self.chk_turbo, self.chk_hide_desktop2, self.chk_follow_gui):
+                blockers.enter_context(QSignalBlocker(widget))
+            self.vpn_choice.setCurrentText(str(data["vpn_choice"]))
+            self.spin_parallel.setValue(data["parallel"])
             self.cbo_upload_mode.setCurrentIndex(0)
-            self.spin_days.setValue(int(data.get("schedule_days", 0)))
-            self.chk_turbo.setChecked(bool(data.get("turbo", True)))
-            self.chk_hide_desktop2.setChecked(bool(data.get("hide_desktop2", False)))
-            self.chk_follow_gui.setChecked(bool(data.get("follow_gui", True)))
-            for w in (self.vpn_choice, self.spin_parallel, self.cbo_upload_mode, self.spin_days, self.chk_turbo, self.chk_hide_desktop2, self.chk_follow_gui):
-                w.blockSignals(False)
-            if data.get("custom_outdir") and os.path.isdir(data["custom_outdir"]):
-                self.custom_outdir = data["custom_outdir"]
-        except Exception:
-            pass
+            self.spin_days.setValue(data["schedule_days"])
+            self.chk_turbo.setChecked(bool(data["turbo"]))
+            self.chk_hide_desktop2.setChecked(bool(data["hide_desktop2"]))
+            self.chk_follow_gui.setChecked(bool(data["follow_gui"]))
+        folder = str(data.get("custom_outdir") or OUTPUTS_DIR)
+        self.custom_outdir = folder if os.path.isdir(folder) else str(OUTPUTS_DIR)
         self._on_hide_desktop2_changed(live_move=False)
-        self._on_vpn_choice_changed(self.vpn_choice.currentText())
+        self._on_vpn_choice_changed(self.vpn_choice.currentText(), persist=False)
+        self._saved_upload = self._upload_values()

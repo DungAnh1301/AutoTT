@@ -39,6 +39,19 @@ def _has_real_mp4(folder: Path) -> bool:
     return False
 
 
+def _matches_render_account(folder: Path, account_id: int, note: str) -> bool:
+    manifest = folder / "manifest.json"
+    if not manifest.exists():
+        return True
+    try:
+        info = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        owner = info.get("account_id")
+        saved_note = str(info.get("account_note") or "").strip()
+        return (owner is None or int(owner) == account_id) and (not saved_note or saved_note.casefold() == note.casefold())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
 def find_ready_unuploaded_folder_for_note(outputs_root: Path, ma_note: str) -> Optional[Path]:
     """Tìm thư mục thành phẩm đã render xong (READY, có ít nhất 1 file .mp4 thật) chưa đăng của 1 nick."""
     target_note = str(ma_note or "").strip().upper()
@@ -141,7 +154,7 @@ def count_ready_unuploaded_folders(
 class AutoTTPipelineWorker(QThread):
     log_signal = Signal(str)
     progress_signal = Signal(int, int, str)
-    channel_started_signal = Signal(str)
+    channel_started_signal = Signal(str, str)
     channel_ready_signal = Signal(str, str)
     channel_exhausted_signal = Signal(int, str, str)
     finished_signal = Signal(int, int, int)
@@ -152,7 +165,6 @@ class AutoTTPipelineWorker(QThread):
         accounts: List[Dict[str, Any]],
         render_config: Optional[Dict[str, Any]] = None,
         auto_swap_on_exhausted: bool = False,
-        skip_uploaded_today: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -161,7 +173,8 @@ class AutoTTPipelineWorker(QThread):
         if render_config:
             self.render_config.update(render_config)
         self.auto_swap_on_exhausted = bool(auto_swap_on_exhausted)
-        self.skip_uploaded_today = bool(skip_uploaded_today)
+        self.session_id = self.accounts[0].get("render_session_id") if self.accounts else None
+        self._ready_folders = {}
         self._cancelled = False
         self._bp_lock = threading.Lock()
 
@@ -173,6 +186,30 @@ class AutoTTPipelineWorker(QThread):
 
     def _log(self, msg: str):
         self.log_signal.emit(msg)
+
+    def _status(self, account_id, status):
+        if not self.session_id:
+            return True
+        return db_manager.set_render_session_status(self.session_id, account_id, status)
+
+    def _announce_ready(self, account_id, note, folder):
+        if self.session_id:
+            marked = db_manager.mark_render_folder_status(self.session_id, account_id, folder, "ready")
+            if not marked:
+                if account_id in db_manager.get_render_session_done_ids(self.session_id):
+                    return
+                if not db_manager.render_session_upload_matches(self.session_id, account_id, folder):
+                    self._status(account_id, "failed")
+                    self._log(f"⚠️ [{note}] Kiểm tra thư mục hoặc lỗi đăng của phiên trước khi chạy lại.")
+                    return
+            with self._bp_lock:
+                self._ready_folders[account_id] = Path(folder)
+        self.channel_ready_signal.emit(note, str(folder))
+
+    def _render_started(self, job, folder):
+        if self.session_id:
+            db_manager.update_video_job_state(job["job_id"], "RENDERING", output_folder=folder)
+        self.channel_started_signal.emit(job["account_note"], folder)
 
     def _wait_for_backpressure(self):
         """
@@ -199,8 +236,18 @@ class AutoTTPipelineWorker(QThread):
                 except Exception:
                     free_b = min_free_bytes + 1
 
-                ready_cnt = count_ready_unuploaded_folders(OUTPUTS_DIR, allowed_notes=active_notes) if auto_up else 0
-                ready_notes = list_ready_unuploaded_notes(OUTPUTS_DIR, allowed_notes=active_notes) if (auto_up and ready_cnt > 0) else []
+                if self.session_id and auto_up:
+                    terminal = (db_manager.get_render_session_terminal_ids(self.session_id)
+                                if len(self._ready_folders) >= max_backlog else set())
+                    self._ready_folders = {
+                        aid: folder for aid, folder in self._ready_folders.items()
+                        if aid not in terminal and folder.is_dir() and not (folder / "uploaded.txt").exists()
+                        and _has_real_mp4(folder)
+                    }
+                    ready_notes = [folder.parent.name for folder in self._ready_folders.values()]
+                else:
+                    ready_notes = list_ready_unuploaded_notes(OUTPUTS_DIR, allowed_notes=active_notes) if auto_up else []
+                ready_cnt = len(ready_notes)
                 if free_b >= min_free_bytes and (not auto_up or ready_cnt < max_backlog):
                     if wait_start > 0:
                         waited = time.monotonic() - wait_start
@@ -233,27 +280,63 @@ class AutoTTPipelineWorker(QThread):
             time.sleep(2.5)
 
     def run(self):
+        try:
+            self._run_pipeline()
+        except Exception as exc:
+            self._cancelled = True
+            self._log(f"❌ Dừng phiên để bảo toàn tiến độ: {exc}")
+            self.finished_signal.emit(0, 1, 0)
+
+    def _run_pipeline(self):
         reset_cli_circuit_breakers()
         eligible_accounts: List[Dict[str, Any]] = []
+        seen = db_manager.get_render_session_done_ids(self.session_id) if self.session_id else set()
         for acc in self.accounts:
+            if self._cancelled:
+                break
+            aid = int(acc["id"])
+            if aid in seen:
+                continue
+            seen.add(aid)
             note = (acc.get("gpm_note") or acc.get("phone_note") or f"Acc_{acc.get('id')}").strip()
             st = (acc.get("status") or "running").lower()
             if st in ("paused", "graduated"):
+                self._status(aid, "failed")
                 self._log(f"⏸️ [{note}] Đang ở trạng thái '{st}' -> Bỏ qua.")
                 continue
             if not acc.get("youtube_channel_id"):
+                self._status(aid, "failed")
                 self._log(f"⚠️ [{note}] Chưa gắn link Kênh YouTube -> Bỏ qua.")
                 continue
-            if self.skip_uploaded_today and db_manager.is_account_uploaded_today(note):
-                self._log(f"⏩ [{note}] Đã đăng thành công trong hôm nay -> Bỏ qua.")
-                continue
-            existing_ready = find_ready_unuploaded_folder_for_note(OUTPUTS_DIR, note)
+            saved_folder = acc.get("render_session_folder")
+            if saved_folder:
+                existing_ready = Path(saved_folder).resolve()
+                if (existing_ready.parent != (OUTPUTS_DIR / note).resolve()
+                        or (existing_ready / "uploaded.txt").exists() or not _has_real_mp4(existing_ready)):
+                    self._status(aid, "failed")
+                    self._log(f"⚠️ [{note}] Không tìm thấy đúng thành phẩm của phiên. Kiểm tra kho trước khi chạy lại.")
+                    continue
+                state_file = existing_ready / "render_state.json"
+                try:
+                    finished = not state_file.exists() or json.loads(state_file.read_text(encoding="utf-8")).get("status") == "finished"
+                except (OSError, ValueError, AttributeError):
+                    finished = False
+                if not finished:
+                    self._status(aid, "failed")
+                    self._log(f"⚠️ [{note}] Lô đăng dở chưa render đủ phần. Kiểm tra tiến độ trước khi chạy lại.")
+                    continue
+            else:
+                existing_ready = find_ready_unuploaded_folder_for_note(OUTPUTS_DIR, note)
             if existing_ready is not None:
+                if self.session_id and not _matches_render_account(existing_ready, aid, note):
+                    self._status(aid, "failed")
+                    self._log(f"⚠️ [{note}] Không xác minh được chủ thư mục {existing_ready.name}. Kiểm tra kho trước khi đăng.")
+                    continue
                 self._log(
                     f"📦 [{note}] Đã có sẵn video thành phẩm chưa đăng ({existing_ready.name}) "
                     f"-> Bỏ qua tải/render mới, đẩy thẳng sang hàng đợi Đăng!"
                 )
-                self.channel_ready_signal.emit(note, str(existing_ready.resolve()))
+                self._announce_ready(aid, note, str(existing_ready.resolve()))
                 continue
             eligible_accounts.append(acc)
 
@@ -290,7 +373,10 @@ class AutoTTPipelineWorker(QThread):
 
                 aid = int(acc["id"])
                 note = (acc.get("gpm_note") or acc.get("phone_note") or f"Acc_{aid}").strip()
+                job_id = None
                 try:
+                    if not self._status(aid, "running"):
+                        continue
                     pick = yt_harvester.pick_and_reserve_video_for_account(
                         account_id=aid,
                         filter_mode_override=filter_mode,
@@ -301,6 +387,7 @@ class AutoTTPipelineWorker(QThread):
                         is_cancelled=self.is_cancelled,
                     )
                     if not pick.get("success"):
+                        self._status(aid, "pending" if pick.get("cancelled") else "failed")
                         with stats_lock:
                             counts["processed"] += 1
                             if pick.get("exhausted"):
@@ -317,6 +404,8 @@ class AutoTTPipelineWorker(QThread):
                         continue
 
                     job_id = int(pick["job_id"])
+                    if self.session_id and not db_manager.bind_render_session_job(self.session_id, aid, job_id):
+                        raise RuntimeError("Không thể gắn video vào phiên. Kiểm tra tiến độ cũ.")
                     vid = pick["video_id"]
 
                     # KÍCH HOẠT NGAY CLI LOCAL VIẾT TIÊU ĐỀ SONG SONG LÚC ĐANG TẢI VIDEO!
@@ -343,6 +432,7 @@ class AutoTTPipelineWorker(QThread):
                         duration_sec=int(pick.get("duration") or 0),
                     )
                     if not dl_res.get("success"):
+                        self._status(aid, "pending" if dl_res.get("cancelled") else "failed")
                         if dl_res.get("cancelled"):
                             db_manager.update_video_job_state(job_id, "FAILED", error_message="Đã hủy")
                         else:
@@ -382,7 +472,13 @@ class AutoTTPipelineWorker(QThread):
                                 q_wait_t0 = time.monotonic()
                                 self._log(f"⏳ [{note}] Đã tải xong, đang xếp hàng chờ GPU render xong kênh trước...")
                             continue
+                    else:
+                        db_manager.update_video_job_state(job_id, "FAILED", error_message="Đã hủy")
+                        self._status(aid, "pending")
                 except Exception as exc:
+                    if job_id:
+                        db_manager.update_video_job_state(job_id, "FAILED", error_message=str(exc))
+                    self._status(aid, "failed")
                     with stats_lock:
                         counts["processed"] += 1
                         counts["fail"] += 1
@@ -424,22 +520,26 @@ class AutoTTPipelineWorker(QThread):
                 break
 
             job_id = int(item["job_id"])
+            aid = int(item["account_id"])
             vid = str(item["video_id"])
             note = item["account_note"]
             raw_path = item["raw_path"]
 
             t0 = time.monotonic()
 
-            res = render_youtube_job(
-                job_info=item,
-                raw_video_path=raw_path,
-                render_cfg=self.render_config,
-                output_base_dir=OUTPUTS_DIR,
-                log_func=self._log,
-                is_cancelled=self.is_cancelled,
-                cleanup_raw_after=True,
-                on_render_started=lambda _dir, _n=note: self.channel_started_signal.emit(_n),
-            )
+            try:
+                res = render_youtube_job(
+                    job_info=item,
+                    raw_video_path=raw_path,
+                    render_cfg=self.render_config,
+                    output_base_dir=OUTPUTS_DIR,
+                    log_func=self._log,
+                    is_cancelled=self.is_cancelled,
+                    cleanup_raw_after=True,
+                    on_render_started=lambda folder: self._render_started(item, folder),
+                )
+            except Exception as exc:
+                res = {"success": False, "message": str(exc)}
 
             with stats_lock:
                 counts["processed"] += 1
@@ -464,14 +564,16 @@ class AutoTTPipelineWorker(QThread):
                 self._log(
                     f"🏆 [{note}] Render hoàn tất {len(parts)} Part trong {elapsed:.1f}s -> Đẩy sang hàng đợi Đăng!"
                 )
-                self.channel_ready_signal.emit(note, out_folder)
+                self._announce_ready(aid, note, out_folder)
             else:
                 if res.get("cancelled"):
                     db_manager.update_video_job_state(job_id, "FAILED", error_message="Đã hủy")
+                    self._status(aid, "pending")
                 else:
                     db_manager.record_video_job_failure(
                         job_id, vid, res.get("message") or "Render thất bại"
                     )
+                    self._status(aid, "failed")
                     self._log(f"❌ [{note}] {res.get('message')}")
 
             with stats_lock:
@@ -492,6 +594,7 @@ class AutoTTPipelineWorker(QThread):
                     if ljid:
                         try:
                             db_manager.update_video_job_state(int(ljid), "FAILED", error_message="Đã hủy")
+                            self._status(leftover["account_id"], "pending")
                         except Exception:
                             pass
                     lrp = str(leftover.get("raw_path") or "").strip()

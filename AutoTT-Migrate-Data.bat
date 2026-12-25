@@ -49,6 +49,20 @@ function Has-OldData([string]$Dir) {
     return ((Test-Path -LiteralPath $db) -or (Test-Path -LiteralPath $cfg))
 }
 
+function Write-MigratedFile([string]$Destination, [byte[]]$Content) {
+    $tempFile = $Destination + '.migrate_' + [guid]::NewGuid().ToString('N')
+    try {
+        [IO.File]::WriteAllBytes($tempFile, $Content)
+        if ([IO.File]::Exists($Destination)) {
+            [IO.File]::Replace($tempFile, $Destination, [System.Management.Automation.Language.NullString]::Value)
+        } else {
+            [IO.File]::Move($tempFile, $Destination)
+        }
+    } finally {
+        Remove-Item -LiteralPath $tempFile -Force -ErrorAction SilentlyContinue
+    }
+}
+
 try {
     $batPath = $env:AUTOTT_MIGRATE_BAT
     if (-not $batPath) { $batPath = $MyInvocation.MyCommand.Path }
@@ -133,6 +147,12 @@ try {
     if (Test-Path -LiteralPath $newCookie) {
         if (-not $hadExisting) { New-Item -ItemType Directory -Force -Path $backupDir | Out-Null; $hadExisting = $true }
         Copy-Item -LiteralPath $newCookie -Destination (Join-Path $backupDir 'youtube_cookies.txt') -Force
+    }
+
+    $newCountries = Join-Path $newDir 'countries.txt'
+    if (Test-Path -LiteralPath $newCountries -PathType Leaf) {
+        if (-not $hadExisting) { New-Item -ItemType Directory -Force -Path $backupDir | Out-Null; $hadExisting = $true }
+        Copy-Item -LiteralPath $newCountries -Destination (Join-Path $backupDir 'countries.txt') -Force
     }
 
     $copied = New-Object System.Collections.Generic.List[string]
@@ -268,12 +288,40 @@ public static class AutoTTSqliteBackup {
     }
 
     # 2) Copy cac file JSON cau hinh, cookie, agy.exe, avatars/backups.
+    $hasUploadConfig = Test-Path -LiteralPath (Join-Path $oldData 'upload_config.json') -PathType Leaf
+    $objectConfigs = @('app_settings.json', 'render_config.json', 'upload_config.json', 'upload_v32_config.json')
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
     Get-ChildItem -LiteralPath $oldData -Filter '*.json' -File -ErrorAction SilentlyContinue | ForEach-Object {
+        $name = $_.Name
         try {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $newData $_.Name) -Force -ErrorAction Stop
-            $copied.Add($_.Name)
+            $bytes = [IO.File]::ReadAllBytes($_.FullName)
+            $json = $utf8.GetString($bytes).TrimStart([char]0xFEFF).Trim()
+            if (-not $json -or ($objectConfigs -contains $name -and -not $json.StartsWith('{'))) {
+                throw 'Invalid configuration'
+            }
+            ConvertFrom-Json -InputObject $json -ErrorAction Stop | Out-Null
         } catch {
-            $warnings.Add("Khong copy duoc $($_.Name): $($_.Exception.Message)")
+            $warnings.Add("Bo qua $name vi khong doc duoc hoac JSON khong hop le.")
+            return
+        }
+        try {
+            Write-MigratedFile (Join-Path $newData $name) $bytes
+            $copied.Add($name)
+            if (-not $hasUploadConfig -and $name -eq 'upload_v32_config.json') {
+                Write-MigratedFile (Join-Path $newData 'upload_config.json') $bytes
+                $copied.Add('upload_config.json (tu upload_v32_config.json)')
+            }
+        } catch {
+            $warnings.Add("Khong copy duoc $name : $($_.Exception.Message)")
+        }
+    }
+    $oldCountries = Join-Path $oldDir 'countries.txt'
+    if (Test-Path -LiteralPath $oldCountries -PathType Leaf) {
+        try {
+            Write-MigratedFile $newCountries ([IO.File]::ReadAllBytes($oldCountries))
+            $copied.Add('countries.txt')
+        } catch {
+            $warnings.Add("Khong copy duoc countries.txt: $($_.Exception.Message)")
         }
     }
     foreach ($sub in @('avatars', 'backups')) {

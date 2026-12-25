@@ -20,11 +20,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from config.settings import AVATARS_DIR, BACKUPS_DIR, DB_PATH, load_app_settings
 from core.source_service import extract_country_from_note, get_country_flag, normalize_youtube_input
 from core.source_profile import rename_source_profiles, source_note
+from data.account_groups import AccountGroupsMixin
+from data.render_sessions import RenderSessionsMixin
 
 _MAIN_DB_RESOLVED = str(Path(DB_PATH).resolve()).lower()
 
 
-class DatabaseManager:
+class DatabaseManager(AccountGroupsMixin, RenderSessionsMixin):
     def __init__(self, db_path: Optional[str | Path] = None):
         self.db_path = str(db_path or DB_PATH)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -400,6 +402,9 @@ class DatabaseManager:
                 ("ai_analyzed_at", "TEXT DEFAULT ''"),
                 ("updated_at", "TEXT DEFAULT ''"),
             ])
+
+            self._init_account_groups(c)
+            self._init_render_sessions(c)
 
         self.seed_default_countries_if_empty()
 
@@ -2121,7 +2126,7 @@ class DatabaseManager:
                 params.append(v)
         params.append(int(job_id))
         with self._write_lock, self.get_connection() as conn:
-            cur = conn.execute(f"UPDATE video_jobs SET {', '.join(updates)} WHERE id = ?", params)
+            cur = conn.execute(f"UPDATE video_jobs SET {', '.join(updates)} WHERE id = ? AND state != 'COMPLETED'", params)
             return cur.rowcount > 0
 
     def save_render_parts(self, job_id: int, parts: List[Dict[str, Any]]):
