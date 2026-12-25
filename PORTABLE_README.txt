@@ -1,4 +1,4 @@
-AutoTT v1.4.2 - BAN PORTABLE (Windows 10/11 64-bit)
+AutoTT v1.4.3 - BAN PORTABLE (Windows 10/11 64-bit)
 ====================================================
 
 CACH CHAY
@@ -21,6 +21,8 @@ DA KEM SAN TRONG BO CAI
 - Sing-box + Proxy Engine (proxy_engine\)
 - Quet an View 30D: tool tu copy curl.exe cua Windows thanh temp\autott_curl_helper.exe
   va chi them helper nay vao ExpressVPN Split Tunnel (khong dung curl he thong).
+- Khi TikTok Studio Analytics tre 1-2 ngay, tool tu bu view that cua video moi dang
+  sau moc du lieu (qua Embed HTTP) de View 30D khong bi thap gia.
 
 CAN CAI THEM TREN MAY MOI (DE DUNG DAY DU TINH NANG)
 ----------------------------------------------------

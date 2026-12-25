@@ -397,11 +397,17 @@ def fetch_tiktok_stats(username_or_url: str, cookie_str: Optional[str] = None) -
 
                     views_7d = 0
                     count_7d = 0
+                    recent_videos: List[Dict[str, Any]] = []
                     for v in videos:
                         vid_id_str = str(v.get("id") or "")
                         play_count = int(v.get("playCount") or 0)
+                        created_ts = int(vid_id_str) >> 32 if vid_id_str.isdigit() else 0
+                        recent_videos.append({
+                            "id": vid_id_str,
+                            "play_count": play_count,
+                            "created_ts": created_ts,
+                        })
                         if vid_id_str.isdigit():
-                            created_ts = int(vid_id_str) >> 32
                             if (now_ts - created_ts) <= seven_days_sec:
                                 views_7d += play_count
                                 count_7d += 1
@@ -459,6 +465,7 @@ def fetch_tiktok_stats(username_or_url: str, cookie_str: Optional[str] = None) -
                         "video_count": video_count,
                         "views_7d": views_7d,
                         "count_7d": count_7d,
+                        "recent_videos": recent_videos,
                         "canonical_url": canonical_u,
                         "avatar_url": str(avatar_url or "").strip(),
                     }
@@ -667,6 +674,85 @@ class TikTokMetricsCollector:
         window = ready[-target_days:]
         return sum(value for _, value in window if value is not None)
 
+    @classmethod
+    def get_insight_cutoff_timestamp(cls, payload, target_days=30, now_local=None):
+        """
+        Trả về timestamp (giây UTC) của MỐC KẾT THÚC ngày cuối cùng đã có số liệu trong vv_history
+        (tức 00:00 UTC của ngày hôm sau). TikTok Studio Analytics trễ 1-2 ngày: các dòng cuối
+        status != 0 (chưa chốt) bị bỏ, nên dữ liệu chỉ tính đến hết ngày
+        now - (end_days + trim) ngày. Video tạo SAU mốc này chắc chắn chưa nằm trong vv_history.
+        Trả None nếu payload không có vv_history hợp lệ.
+        """
+        if not isinstance(payload, dict):
+            return None
+        history = payload.get("vv_history")
+        if not isinstance(history, list) or not history:
+            return None
+        trailing_non_ok = 0
+        for entry in reversed(history):
+            if not isinstance(entry, dict):
+                return None
+            if entry.get("status", 0) in (0, "0"):
+                break
+            trailing_non_ok += 1
+        trim = min(trailing_non_ok, 2)
+        extra = payload.get("extra") if isinstance(payload.get("extra"), dict) else {}
+        raw_now = extra.get("now")
+        now_utc = None
+        try:
+            if raw_now not in (None, ""):
+                now_ts = float(raw_now)
+                if now_ts > 1e12:
+                    now_ts /= 1000.0
+                now_utc = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        except (TypeError, ValueError, OverflowError, OSError):
+            now_utc = None
+        if now_utc is None:
+            now_utc = datetime.now(timezone.utc)
+        if now_local is None:
+            now_local = datetime.now().astimezone()
+        shift = 1 if now_utc.date() > now_local.date() else 0
+        end_days = 1 + shift
+        last_ready_day = (now_utc - timedelta(days=end_days + trim)).date()
+        cutoff_end = datetime(
+            last_ready_day.year, last_ready_day.month, last_ready_day.day,
+            tzinfo=timezone.utc
+        ) + timedelta(days=1)
+        return int(cutoff_end.timestamp())
+
+    @staticmethod
+    def adjust_views_30d_for_new_videos(views_30d, cutoff_ts, recent_videos):
+        """
+        Bù view thật của các video mới đăng SAU ngày Analytics đã chốt.
+        Video tạo sau cutoff chắc chắn chưa có view nào trong vv_history -> cộng toàn bộ playCount
+        (lấy từ Embed HTTP, không mở GPM). Trả (views_adjusted, added_views, added_videos).
+        """
+        try:
+            base = int(views_30d or 0)
+            cutoff = int(cutoff_ts or 0)
+        except (TypeError, ValueError):
+            return int(views_30d or 0), 0, 0
+        added = 0
+        count = 0
+        seen_ids = set()
+        for video in recent_videos or []:
+            if not isinstance(video, dict):
+                continue
+            vid = str(video.get("id") or "")
+            if vid and vid in seen_ids:
+                continue
+            try:
+                created_ts = int(video.get("created_ts") or 0)
+                play_count = int(video.get("play_count") or 0)
+            except (TypeError, ValueError):
+                continue
+            if created_ts > cutoff and play_count > 0:
+                added += play_count
+                count += 1
+                if vid:
+                    seen_ids.add(vid)
+        return base + added, added, count
+
     _INSIGHT_SCRIPT = """
         (async () => {
             try {
@@ -832,6 +918,7 @@ class TikTokMetricsCollector:
                     "http_status": 200,
                     "status_code": status_code,
                     "views_30d": views_30d,
+                    "views_30d_cutoff_ts": self.get_insight_cutoff_timestamp(payload),
                     "followers": followers,
                 }
             return {
@@ -1140,6 +1227,7 @@ class TikTokMetricsCollector:
                 "video_count": vc_disp,
                 "status": status,
                 "has_cookies": bool(existing_cookie),
+                "recent_videos": st.get("recent_videos") or [],
                 "message": f"Quét nhanh thành công: {followers:,} followers, {vc_disp:,} video, giữ nguyên View 30D{healed_note}",
             }
         except Exception as fast_err:
@@ -1220,7 +1308,8 @@ class TikTokMetricsCollector:
             # Cookie hết hạn / curl bị chặn / API lỗi -> fallback GPM Chrome (đã qua VPN guard ở trên)
             return {"needs_gpm": True, "reason": direct.get("error") or "cookie hết hạn"}
 
-        insight_views = int(direct.get("views_30d") or 0)
+        studio_views = int(direct.get("views_30d") or 0)
+        insight_views = studio_views
         insight_followers = direct.get("followers")
 
         # Cập nhật best-effort metadata (video_count, avatar, tự nắn link) qua Embed như luồng cũ.
@@ -1231,6 +1320,16 @@ class TikTokMetricsCollector:
             logger.info(f"[HIDDEN SCAN] Embed metadata lỗi cho nick #{account_id}: {embed_exc}")
         if _is_cancelled(cancel_check):
             return _aborted()
+
+        # Bù view thật của video đăng sau ngày Analytics chốt (TikTok lag 1-2 ngày)
+        cutoff_ts = direct.get("views_30d_cutoff_ts")
+        recent_videos = (embed_res or {}).get("recent_videos") if isinstance(embed_res, dict) else []
+        live_added = 0
+        live_added_videos = 0
+        if cutoff_ts and recent_videos:
+            insight_views, live_added, live_added_videos = self.adjust_views_30d_for_new_videos(
+                studio_views, cutoff_ts, recent_videos
+            )
 
         cur = db_manager.get_tiktok_account(account_id) or {}
         if insight_followers is not None:
@@ -1255,16 +1354,22 @@ class TikTokMetricsCollector:
             status=status,
         )
         vc_disp = int(cur.get("video_count") or acc_info.get("video_count") or 0)
+        msg = f"Quét ẩn HTTP: {followers:,} followers, View 30D: {insight_views:,}"
+        if live_added > 0:
+            msg += f" (Studio {studio_views:,} + {live_added:,} view {live_added_videos} video mới)"
         return {
             "success": True,
             "account_id": account_id,
             "followers": followers,
             "views_7d": insight_views,
+            "views_30d_studio": studio_views,
+            "views_30d_live_added": live_added,
+            "views_30d_live_added_videos": live_added_videos,
             "video_count": vc_disp,
             "status": status,
             "has_cookies": True,
             "hidden_direct": True,
-            "message": f"Quét ẩn HTTP: {followers:,} followers, View 30D: {insight_views:,}",
+            "message": msg,
         }
 
     def sync_account(
