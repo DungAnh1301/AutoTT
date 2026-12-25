@@ -1659,69 +1659,6 @@ class TestAutoTTPostAudit(unittest.TestCase):
         self.assertEqual(done, [(1, 0)])
         worker_disc.assert_called_once()
 
-    def test_45_hidden_scan_adds_new_video_views_after_studio_cutoff(self):
-        import json as _json
-        from unittest.mock import patch
-        from core import tiktok_metrics
-
-        collector = tiktok_metrics.TikTokMetricsCollector()
-        hist = [{"status": 0, "value": str(i + 1)} for i in range(57)] + [{"status": 2}]
-        payload = {
-            "status_code": 0,
-            "vv_history": hist,
-            "follower_num": {"value": 130},
-            "extra": {"now": 1798136659000},  # 2026-12-24 18:24:19 UTC
-        }
-        est_cutoff = collector.get_insight_cutoff_timestamp(payload, target_days=30)
-        # extra.now = 24/12 18:24 UTC -> ngày chốt cuối là 22/12, mốc kết thúc = 23/12 00:00 UTC
-        expected_cutoff = int(datetime(2026, 12, 23, 0, 0, 0, tzinfo=timezone.utc).timestamp())
-        self.assertEqual(est_cutoff, expected_cutoff)
-
-        recent = [
-            {"id": "7722430195386387726", "play_count": 1998, "created_ts": 1798018392},
-            {"id": "7722430149727194382", "play_count": 16100, "created_ts": 1798018382},
-            {"id": "7722430098493771021", "play_count": 22900, "created_ts": 1798018370},
-            {"id": "7722430006567128333", "play_count": 695, "created_ts": 1798018349},
-            # Video cũ hơn cutoff không được cộng (đã nằm trong vv_history)
-            {"id": "7721662597178690829", "play_count": 431, "created_ts": 1797840000},
-        ]
-        adjusted, added, count = collector.adjust_views_30d_for_new_videos(17634, est_cutoff, recent)
-        self.assertEqual((added, count), (41693, 4))
-        self.assertEqual(adjusted, 17634 + 41693)
-
-        with tempfile.TemporaryDirectory() as tmp:
-            database = DatabaseManager(Path(tmp) / "live_adjust.db")
-            url = "https://www.tiktok.com/@user2212695038003"
-            acc_id = database.add_tiktok_account(
-                "US-511-3", "gpm-511", gpm_note="US-511-3", tiktok_url=url,
-                cookies="sessionid=abc; ttwid=xyz", followers=10, views_7d=100, country_code="US",
-            )
-            fake_curl = Path(tmp) / "curl.exe"
-            fake_curl.write_bytes(b"")
-            with (
-                patch.object(tiktok_metrics, "db_manager", database),
-                patch("core.vpn_manager.detect_account_country", return_value="US"),
-                patch("core.uploader.vpn_engine.ensure_direct_http_split_helper_ready", return_value=True),
-                patch("core.uploader.vpn_engine.get_direct_http_helper_path", return_value=str(fake_curl)),
-                patch("core.vpn_manager.ensure_vpn_for_country", return_value={"success": True}),
-                patch("core.vpn_manager.get_current_vpn_status", return_value={"connected": True}),
-                patch.object(tiktok_metrics, "_run_curl_insight_request", return_value=(200, _json.dumps(payload), "")),
-                patch.object(tiktok_metrics, "fetch_tiktok_stats", return_value={
-                    "follower_count": 130, "video_count": 264, "views_7d": 49651,
-                    "canonical_url": url, "user_uid": "", "recent_videos": recent,
-                }),
-                patch.object(collector.gpm, "start_profile") as gpm_start,
-            ):
-                res = collector.sync_account(acc_id, "gpm-511", close_browser_after=True, force_gpm=False)
-            self.assertTrue(res["success"], res)
-            base_views = sum(range(28, 58))
-            self.assertEqual(res["views_7d"], base_views + 41693)
-            self.assertEqual(res["views_30d_studio"], base_views)
-            self.assertEqual(res["views_30d_live_added"], 41693)
-            self.assertIn("41693", res["message"].replace(",", ""))
-            self.assertEqual(database.get_tiktok_account(acc_id)["views_7d"], base_views + 41693)
-            gpm_start.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

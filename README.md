@@ -1,4 +1,4 @@
-# ⚡ AutoTT Pro (`v1.4.3`)
+# ⚡ AutoTT Pro (`v1.4.4`)
 
 Hệ thống quản lý dàn kênh TikTok đa quốc gia (GPMLogin + Sticky ExpressVPN/Proxy) kết hợp **100% Nguồn Kênh YouTube**: Tự động quét bốc video chưa đăng (3 Tầng + Cache SQLite `0.01s`), Render 9:16 Chia Part GPU NVENC và **Chạy Cuốn Chiếu (Render Xong ➔ Đăng Luôn ➔ Tự Xóa File Rác)**.
 
@@ -8,7 +8,7 @@ Hệ thống quản lý dàn kênh TikTok đa quốc gia (GPMLogin + Sticky Expr
 
 ### Cách 1: Bản Portable (khuyên dùng — không cần cài Python)
 
-1. Tải file **`AutoTT-Portable-v1.4.3-win64.zip`** tại mục **[Releases](https://github.com/DungAnh1301/AutoTT/releases/latest)**.
+1. Tải file **`AutoTT-Portable-v1.4.4-win64.zip`** tại mục **[Releases](https://github.com/DungAnh1301/AutoTT/releases/latest)**.
 2. Giải nén toàn bộ ra một thư mục bất kỳ (ví dụ `D:\AutoTT`).
 3. Chạy **`AutoTT.exe`** (hoặc `Run-AutoTT.bat`) trong thư mục vừa giải nén.
 
@@ -55,7 +55,7 @@ Máy mới sẽ tự tạo CSDL và cấu hình mặc định ở lần chạy �
 1. **Quản Lý Dàn Nick & Đổi Nóng Kênh YouTube (`Tab 1`)**
    - Lưu toàn bộ nick TikTok + Profile GPM + Cụm VPN cố định + Chỉ số `Follow / View 7D (Δ)` trong CSDL SQLite `data/autott.db`.
    - Nút **`📊 Quét View`**: quét **ẩn** Followers + View 30D bằng HTTP trực tiếp tới TikTok `data/insight` từ cookie Chrome đã lưu trong DB + ExpressVPN của nick (**không mở Chrome/GPM**). Helper `temp/autott_curl_helper.exe` được tự copy từ `curl.exe` của Windows và thêm vào ExpressVPN Split Tunnel (chỉ helper này đi VPN, không ảnh hưởng `curl.exe` hệ thống); cookie hết hạn tự fallback mở GPM Chrome; quét xong tự ngắt VPN nếu trước đó VPN đang tắt.
-   - **View 30D chuẩn Studio:** request `days/end_days` và cách cộng số liệu bám đúng công thức frontend TikTok Studio (`days=2*target+shift+2`, bỏ tối đa 2 dòng non-OK cuối mảng rồi cộng 30 dòng OK gần nhất), sửa lỗi thiếu 1 ngày của bản cũ. Khi Analytics của TikTok trễ 1–2 ngày, tool tự bù view thật của các video mới đăng sau mốc dữ liệu (lấy qua Embed HTTP, không mở GPM) để View 30D không bị thấp giả.
+   - **View 30D chuẩn Studio:** request `days/end_days` và cách cộng số liệu bám đúng công thức frontend TikTok Studio (`days=2*target+shift+2`, bỏ tối đa 2 dòng non-OK cuối mảng rồi cộng 30 dòng OK gần nhất), sửa lỗi thiếu 1 ngày của bản cũ.
    - **Tắt tool sạch:** đóng AutoTT (kể cả khi đang quét) sẽ dừng worker hợp tác và ngắt ExpressVPN; **giữ nguyên cấu hình ExpressVPN Split Tunnel** (không tắt, không xóa rules GPM/helper) để lần mở sau dùng ngay. Máy đã cấp đủ quyền tối ưu sẽ không xin UAC mỗi lần mở.
    - Kênh YouTube không nổ view? Bấm **`🔄 Đổi YT`** để dán link mới hoặc bốc 1-Click từ **Kho Dự Bị** cùng quốc gia — tự động lưu kênh cũ vào sổ lịch sử (không bao giờ gán nhầm lại kênh xịt) và tự reset mốc đo View 7D.
 2. **Kho Kênh YouTube & Chống Đăng Trùng Vĩnh Viễn (`Tab 2`)**
@@ -72,7 +72,7 @@ Máy mới sẽ tự tạo CSDL và cấu hình mặc định ở lần chạy �
 
 - **Build EXE & đóng gói portable:**
   ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_portable.ps1 -Version v1.4.3
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_portable.ps1 -Version v1.4.4
   ```
   Script sẽ chạy PyInstaller theo `AutoTT.spec`, gom runtime sạch (không kèm dữ liệu cá nhân) và tạo file ZIP trong thư mục gốc.
 - **Build EXE nhanh:** chạy `build_exe.bat`.
