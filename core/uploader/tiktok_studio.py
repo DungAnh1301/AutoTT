@@ -26,6 +26,70 @@ import re
 
 
 from datetime import datetime, timedelta
+from core.safe_file_io import (
+    LocalStorageError,
+    is_local_storage_error,
+    preflight_writable_file,
+    safe_atomic_write_json,
+)
+
+
+def get_progress_file_path(folder_path):
+    output_root = os.path.dirname(os.path.dirname(os.path.abspath(folder_path)))
+    return os.path.join(output_root, "TIEN_DO_DANG_VIDEO.json")
+
+
+def resolve_actual_upload_folder(folder_path):
+    actual = os.path.abspath(folder_path)
+    if os.path.isdir(actual):
+        try:
+            has_root_media = any(f.lower().endswith(".mp4") for f in os.listdir(actual))
+        except OSError:
+            has_root_media = False
+        if not has_root_media:
+            try:
+                entries = sorted(os.listdir(actual))
+            except OSError:
+                entries = []
+            for item in entries:
+                sub_p = os.path.join(actual, item)
+                if os.path.isdir(sub_p) and "del_output" not in item.lower():
+                    try:
+                        if any(f.lower().endswith(".mp4") for f in os.listdir(sub_p)):
+                            return sub_p
+                    except OSError:
+                        continue
+    return actual
+
+
+def preflight_upload_progress(folder_path):
+    actual_folder = resolve_actual_upload_folder(folder_path)
+    progress_path = get_progress_file_path(actual_folder)
+    with _PROGRESS_FILE_LOCK:
+        try:
+            return preflight_writable_file(progress_path)
+        except Exception as exc:
+            return False, str(exc)
+
+
+def _merge_and_write_progress(progress_path, ma_note, saved_entry, progress_data):
+    with _PROGRESS_FILE_LOCK:
+        disk_data = {}
+        if os.path.isfile(progress_path):
+            try:
+                with open(progress_path, "r", encoding="utf-8") as rf:
+                    loaded = json.load(rf)
+                    if isinstance(loaded, dict):
+                        disk_data = loaded
+            except Exception:
+                disk_data = {}
+        disk_data.update(progress_data)
+        disk_data[ma_note] = saved_entry
+        progress_data[ma_note] = saved_entry
+        try:
+            safe_atomic_write_json(progress_path, disk_data)
+        except Exception as exc:
+            raise LocalStorageError(f"Không ghi được sổ tiến độ {progress_path}: {exc}") from exc
 
 
 SELENIUM_IMPORT_ERROR = ""
@@ -1706,7 +1770,9 @@ def _finish_successful_upload(ma_note, driver, write_log, insights=None):
     try:
         if not insights or not insights.saved:
             from core.uploader.cookie_metrics import auto_check_studio_metrics_after_upload
-            auto_check_studio_metrics_after_upload(ma_note, driver, log_func=write_log)
+            auto_check_studio_metrics_after_upload(
+                ma_note, driver, log_func=write_log, upload_account=insights.account if insights else None,
+            )
     except Exception as exc:
         write_log(f"⚠️ [CHECK STUDIO] [{ma_note}] Lỗi quét View 30D sau đăng: {exc}")
     finally:
@@ -2249,28 +2315,10 @@ def start_upload_process(port, folder_path, log_func=None, driver_path=None, ma_
 
 
         def save_progress():
-            with _PROGRESS_FILE_LOCK:
-                saved_entry["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-                saved_entry["videos"] = list(videos)
-                saved_entry["posted_files"] = [v for v in videos if v in posted_files]
-                disk_data = {}
-                if os.path.isfile(progress_path):
-                    try:
-                        with open(progress_path, "r", encoding="utf-8") as rf:
-                            loaded = json.load(rf)
-                            if isinstance(loaded, dict):
-                                disk_data = loaded
-                    except Exception:
-                        disk_data = {}
-                disk_data.update(progress_data)
-                disk_data[ma_note] = saved_entry
-                progress_data[ma_note] = saved_entry
-                temp_path = f"{progress_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-                with open(temp_path, "w", encoding="utf-8") as f:
-                    json.dump(disk_data, f, ensure_ascii=False, indent=2)
-                    f.flush()
-                    os.fsync(f.fileno())
-                os.replace(temp_path, progress_path)
+            saved_entry["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            saved_entry["videos"] = list(videos)
+            saved_entry["posted_files"] = [v for v in videos if v in posted_files]
+            _merge_and_write_progress(progress_path, ma_note, saved_entry, progress_data)
 
 
         save_progress()
@@ -6475,6 +6523,21 @@ def start_upload_process(port, folder_path, log_func=None, driver_path=None, ma_
 
 
     except Exception as e:
+
+
+        if is_local_storage_error(e):
+
+            write_log(f"❌ [LỖI LƯU FILE CỤC BỘ] {e}")
+
+            try:
+
+                driver.quit()
+
+            except Exception:
+
+                pass
+
+            return f"LOCAL_STORAGE_ERROR:{e}"
 
 
         err_msg = str(e).lower()

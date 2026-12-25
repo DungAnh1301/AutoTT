@@ -22,6 +22,7 @@ EXPRESSVPN_CLI = r"C:\Program Files\ExpressVPN\expressvpnctl.exe"
 EXPRESSVPN_SETTINGS_PATH = r"C:\Program Files\ExpressVPN\data\settings.json"
 
 import threading
+from core.safe_file_io import safe_atomic_write_json
 _IP_GUARD_TLS = threading.local()
 REAL_VN_PUBLIC_IP = None
 
@@ -591,13 +592,7 @@ def _save_daily_weights(data):
 
     try:
 
-        tmp = w_file.with_suffix(".tmp")
-
-        with open(tmp, "w", encoding="utf-8") as f:
-
-            json.dump(data, f, ensure_ascii=False, indent=2)
-
-        tmp.replace(w_file)
+        safe_atomic_write_json(w_file, data)
 
     except Exception:
 

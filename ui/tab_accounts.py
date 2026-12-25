@@ -8,7 +8,7 @@ Tab 1: Quản Lý Dàn Kênh TikTok & GPMLogin (`ui/tab_accounts.py`) — v1.2 U
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import threading
@@ -45,6 +45,7 @@ from core.source_service import extract_country_from_note, get_country_flag
 from core.tiktok_metrics import tiktok_metrics_collector
 from core.vpn_manager import load_country_map
 from data.db_manager import db_manager
+from ui.dialog_auto_youtube_swap import AutoYouTubeSwapDialog
 from ui.dialog_manage_countries import ManageCountriesDialog
 from ui.dialog_swap_youtube import SwapYouTubeChannelDialog
 from ui.dialog_youtube_editor import YouTubeChannelEditorDialog
@@ -113,6 +114,8 @@ class SyncMetricsWorker(QThread):
         super().__init__(parent)
         self.accounts = accounts
         self.force_gpm = force_gpm
+        self.swap_messages = []
+        self.swap_count = 0
         self._stop = False
         self._cancel_event = threading.Event()
 
@@ -156,6 +159,16 @@ class SyncMetricsWorker(QThread):
                     res = {"success": False, "message": str(exc)}
                 if isinstance(res, dict) and res.get("success"):
                     ok_cnt += 1
+                    swap = res.get("auto_swap") or {}
+                    if swap.get("success"):
+                        self.swap_count += 1
+                    if swap.get("message"):
+                        self.swap_messages.append(f"{note}: {swap['message']}")
+                    elif acc.get("auto_swap_metric"):
+                        period = acc["auto_swap_metric"]
+                        key = "studio_views_7d" if period == "7d" else "views_30d"
+                        if res.get(key) is None:
+                            self.swap_messages.append(f"{note}: Chưa xác minh View {period.upper()}, giữ nguồn cũ.")
                 elif isinstance(res, dict) and res.get("cancelled"):
                     break
                 else:
@@ -449,6 +462,12 @@ class TabAccounts(QWidget):
         self.txt_search.textChanged.connect(self.reload_all_data)
         row1.addWidget(self.txt_search, 1)
 
+        btn_auto_yt = QPushButton("🎲 Auto đổi YT")
+        btn_auto_yt.setProperty("class", "btn-primary")
+        btn_auto_yt.setToolTip("Bật hoặc tắt tự đổi nguồn theo View 30D hoặc 7D cho các nick đã tích.")
+        btn_auto_yt.clicked.connect(self.on_configure_auto_youtube_swap)
+        row1.addWidget(btn_auto_yt)
+
         btn_refresh = QPushButton("🔄")
         btn_refresh.setFixedWidth(30)
         btn_refresh.clicked.connect(self.reload_all_data)
@@ -483,8 +502,9 @@ class TabAccounts(QWidget):
 
         self.btn_sync = QPushButton("📊 Quét View")
         self.btn_sync.setToolTip(
-            "Quét ẩn Followers + View 30D bằng HTTP trực tiếp (cookie DB + VPN của nick, KHÔNG mở Chrome/GPM).\n"
-            "Nếu cookie hết hạn -> tự fallback mở GPM Chrome. Quét xong tự ngắt VPN nếu VPN đang tắt trước đó."
+            "Quét các nick đã tích. Nếu không tích nick nào, quét tất cả nick có link TikTok.\n"
+            "Đọc Follow, View 30D và 7D qua HTTP. Có thể mở GPM nếu cookie hết hạn hoặc thiếu số liệu.\n"
+            "Nick đã bật Auto đổi YT có thể đổi nguồn sau lần quét này."
         )
         self.btn_sync.clicked.connect(lambda: self.on_sync_metrics(force_gpm=False))
         row2.addWidget(self.btn_sync)
@@ -580,6 +600,8 @@ class TabAccounts(QWidget):
             "TT",
             "Đổi YT",
             "GPM",
+            "View 7D",
+            "Auto đổi YT",
         ]
         tbl = QTableWidget(0, len(headers))
         tbl.setHorizontalHeaderLabels(headers)
@@ -622,6 +644,12 @@ class TabAccounts(QWidget):
         tbl.setColumnWidth(11, 62)
         h.setSectionResizeMode(12, QHeaderView.Fixed)
         tbl.setColumnWidth(12, 66)
+        h.setSectionResizeMode(13, QHeaderView.Interactive)
+        tbl.setColumnWidth(13, 76)
+        h.setSectionResizeMode(14, QHeaderView.Interactive)
+        tbl.setColumnWidth(14, 105)
+        h.moveSection(13, 10)
+        h.moveSection(14, 11)
         return tbl
 
     def _on_bg_avatar_ready(self, ch_id: int, saved_path: str):
@@ -786,14 +814,38 @@ class TabAccounts(QWidget):
                     it_fl.setForeground(QColor("#10b981"))
                 tbl.setItem(r, 8, it_fl)
 
-                v7 = int(acc.get("views_7d") or 0)
-                v7_d = int(acc.get("views_7d_delta") or 0)
+                period = (acc.get("auto_swap_metric") or "").upper()
+                monthly = int(acc.get("views_7d") or 0)
+                monthly_delta = int(acc.get("views_7d_delta") or 0)
                 checked = acc.get("views_30d_checked_at")
-                it_v7 = SortableTableItem(f"{fmt_num(v7)}{fmt_delta(v7_d)}" if checked else "?", sort_key=v7 if checked else -1)
-                it_v7.setToolTip(f"View 30D đã kiểm tra lúc {checked.replace('T', ' ')}" if checked else "Chưa xác minh đủ 30 ngày. Số cũ vẫn được giữ trong dữ liệu.")
-                it_v7.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-                it_v7.setForeground(QColor("#10b981" if v7_d > 0 else ("#f87171" if v7 == 0 and up_cnt >= 3 else "#e2e8f0")))
-                tbl.setItem(r, 9, it_v7)
+                monthly_label = f"{monthly:,}" if period == "30D" else fmt_num(monthly)
+                month_item = SortableTableItem(f"{monthly_label}{fmt_delta(monthly_delta)}" if checked else "?", sort_key=monthly if checked else -1)
+                month_item.setToolTip(f"View 30D: {monthly:,}{fmt_delta(monthly_delta)} • {checked.replace('T', ' ')}" if checked else "Chưa xác minh đủ 30 ngày. Số cũ vẫn được giữ trong dữ liệu.")
+                month_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                month_item.setForeground(QColor("#10b981" if monthly_delta > 0 else ("#f87171" if monthly == 0 and up_cnt >= 3 else "#e2e8f0")))
+                tbl.setItem(r, 9, month_item)
+
+                weekly = acc.get("studio_views_7d")
+                week_checked = acc.get("studio_views_7d_checked_at")
+                verified = weekly is not None and bool(week_checked)
+                weekly_label = f"{weekly:,}" if verified and period == "7D" else fmt_num(weekly)
+                week_item = SortableTableItem(weekly_label if verified else "?", sort_key=weekly if verified else -1)
+                week_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                week_item.setToolTip(f"View 7D: {weekly:,} • {week_checked.replace('T', ' ')}" if verified else "Chưa xác minh đủ 7 ngày từ Studio.")
+                tbl.setItem(r, 13, week_item)
+
+                threshold = int(acc.get("auto_swap_threshold") or 0)
+                rule = f"{period} < {threshold:,}" if period else "Tắt"
+                auto_item = SortableTableItem(rule, sort_key=(period, threshold))
+                auto_item.setTextAlignment(Qt.AlignCenter)
+                auto_item.setForeground(QColor("#38bdf8" if period else "#64748b"))
+                tooltip = f"Tự đổi khi View {rule}." if period else "Tích nick và bấm Auto đổi YT để bật."
+                if (acc.get("auto_swap_pending_at") or "") > (datetime.now() - timedelta(days=1)).isoformat():
+                    tooltip += " Chờ render và đăng xong."
+                if acc.get("auto_swap_last_day"):
+                    tooltip += f" Lần tự đổi gần nhất: {acc['auto_swap_last_day']}."
+                auto_item.setToolTip(tooltip)
+                tbl.setItem(r, 14, auto_item)
 
                 st = (acc.get("status") or "running").lower()
                 if is_operating:
@@ -1149,7 +1201,9 @@ class TabAccounts(QWidget):
         if self.sync_worker and self.sync_worker.isRunning():
             self.sync_worker.stop()
             return
-        targets = target_accounts or [a for a in db_manager.get_all_tiktok_accounts() if a.get("tiktok_url") or force_gpm]
+        if target_accounts is None:
+            target_accounts = self._get_checked_accounts() or db_manager.get_all_tiktok_accounts()
+        targets = [account for account in target_accounts if account.get("tiktok_url") or force_gpm]
         if not targets:
             QMessageBox.information(self, "Chưa có link TikTok", "Click đúp cột 'Kênh TikTok' để lấy tự động từ GPM hoặc điền link @username.")
             return
@@ -1167,7 +1221,38 @@ class TabAccounts(QWidget):
         self.prog_bar.setVisible(False)
         self.btn_sync.setText("📊 Quét View")
         self.reload_all_data()
-        QMessageBox.information(self, "Hoàn tất quét chỉ số", f"✅ Thành công: {ok_cnt} nick | ⚠️ Lỗi/Bỏ qua: {fail_cnt} nick.")
+        message = f"✅ Thành công: {ok_cnt} nick | ⚠️ Lỗi/Bỏ qua: {fail_cnt} nick."
+        if self.sync_worker and self.sync_worker.swap_messages:
+            if self.sync_worker.swap_count:
+                self.accounts_updated_signal.emit()
+            details = self.sync_worker.swap_messages
+            message += f"\n\nAuto đổi YT: đã đổi {self.sync_worker.swap_count} nick.\n" + "\n".join(details[:8])
+            if len(details) > 8:
+                message += f"\n… và {len(details) - 8} nick khác."
+        QMessageBox.information(self, "Hoàn tất quét chỉ số", message)
+
+    def on_configure_auto_youtube_swap(self):
+        checked = self._get_checked_accounts()
+        if not checked:
+            QMessageBox.information(self, "Auto đổi YT", "Hãy tích các nick cần cấu hình ở cột đầu tiên.")
+            return
+        rules = {(account.get("auto_swap_metric") or "", int(account.get("auto_swap_threshold") or 0)) for account in checked}
+        metric, threshold = next(iter(rules)) if len(rules) == 1 else ("", 0)
+        dialog = AutoYouTubeSwapDialog(len(checked), self, metric=metric, threshold=threshold, mixed=len(rules) > 1)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        selected_ids = {int(account["id"]) for account in checked}
+        try:
+            db_manager.configure_auto_youtube_swap(list(selected_ids), *dialog.settings())
+        except Exception as exc:
+            QMessageBox.warning(self, "Không lưu được Auto đổi YT", str(exc))
+            return
+        self.reload_all_data()
+        table = self._current_table()
+        for row in range(table.rowCount()):
+            checkbox = table.item(row, 0)
+            if checkbox.data(Qt.UserRole)["id"] in selected_ids:
+                checkbox.setCheckState(Qt.Checked)
 
     def on_random_assign_youtube(self):
         import random

@@ -1,4 +1,4 @@
-# ⚡ AutoTT Pro (`v1.4.4`)
+# ⚡ AutoTT Pro (`v1.4.5`)
 
 Hệ thống quản lý dàn kênh TikTok đa quốc gia (GPMLogin + Sticky ExpressVPN/Proxy) kết hợp **100% Nguồn Kênh YouTube**: Tự động quét bốc video chưa đăng (3 Tầng + Cache SQLite `0.01s`), Render 9:16 Chia Part GPU NVENC và **Chạy Cuốn Chiếu (Render Xong ➔ Đăng Luôn ➔ Tự Xóa File Rác)**.
 
@@ -8,7 +8,7 @@ Hệ thống quản lý dàn kênh TikTok đa quốc gia (GPMLogin + Sticky Expr
 
 ### Cách 1: Bản Portable (khuyên dùng — không cần cài Python)
 
-1. Tải file **`AutoTT-Portable-v1.4.4-win64.zip`** tại mục **[Releases](https://github.com/DungAnh1301/AutoTT/releases/latest)**.
+1. Dùng file **`AutoTT-Portable-v1.4.5-win64.zip`** hoặc tải bản đã phát hành tại mục **[Releases](https://github.com/DungAnh1301/AutoTT/releases/latest)**.
 2. Giải nén toàn bộ ra một thư mục bất kỳ (ví dụ `D:\AutoTT`).
 3. Chạy **`AutoTT.exe`** (hoặc `Run-AutoTT.bat`) trong thư mục vừa giải nén.
 
@@ -53,11 +53,13 @@ Máy mới sẽ tự tạo CSDL và cấu hình mặc định ở lần chạy �
 ## ✨ Tính năng cốt lõi
 
 1. **Quản Lý Dàn Nick & Đổi Nóng Kênh YouTube (`Tab 1`)**
-   - Lưu toàn bộ nick TikTok + Profile GPM + Cụm VPN cố định + Chỉ số `Follow / View 7D (Δ)` trong CSDL SQLite `data/autott.db`.
-   - Nút **`📊 Quét View`**: quét **ẩn** Followers + View 30D bằng HTTP trực tiếp tới TikTok `data/insight` từ cookie Chrome đã lưu trong DB + ExpressVPN của nick (**không mở Chrome/GPM**). Helper `temp/autott_curl_helper.exe` được tự copy từ `curl.exe` của Windows và thêm vào ExpressVPN Split Tunnel (chỉ helper này đi VPN, không ảnh hưởng `curl.exe` hệ thống); cookie hết hạn tự fallback mở GPM Chrome; quét xong tự ngắt VPN nếu trước đó VPN đang tắt.
-   - **View 30D chuẩn Studio:** request `days/end_days` và cách cộng số liệu bám đúng công thức frontend TikTok Studio (`days=2*target+shift+2`, bỏ tối đa 2 dòng non-OK cuối mảng rồi cộng 30 dòng OK gần nhất), sửa lỗi thiếu 1 ngày của bản cũ.
+   - Lưu nick TikTok, profile GPM, cụm VPN và chỉ số **Follow / View 30D (Δ) / View 7D** trong SQLite. Hai cột view cũng hiện trên hàng đợi đăng. Dấu `?` là chưa có số đã xác minh, không phải 0 view.
+   - Nút **`📊 Quét View`**: quét các nick đã tích, hoặc tất cả nick có link TikTok nếu không tích nick nào. Ưu tiên quét ẩn Follow, View 30D và 7D qua HTTP. Helper `temp/autott_curl_helper.exe` được tự copy từ `curl.exe` của Windows và thêm vào ExpressVPN Split Tunnel (chỉ helper này đi VPN, không ảnh hưởng `curl.exe` hệ thống). Nếu cookie hết hạn hoặc cần quét bù 30D, tool có thể mở GPM Chrome. Quét xong tự ngắt VPN nếu trước đó VPN đang tắt.
+   - **View 30D và 7D:** tính riêng hai kỳ từ cùng lịch sử lượt xem video của Studio. Nếu dữ liệu không ghi ngày thì bỏ tối đa hai dòng chờ cập nhật ở cuối. Kỳ thiếu ngày hoặc có số không hợp lệ sẽ giữ kết quả cũ, không dùng số cũ để đổi nguồn. Di chuột lên cột view để xem lần xác minh gần nhất.
+   - **🎲 Auto đổi YT** (mặc định tắt): tích nick → bấm nút → bật → chọn **một** kỳ 30D hoặc 7D → tự nhập ngưỡng view chung cho các nick đã tích → **Áp dụng**. Cả hai kỳ đều không có ngưỡng mặc định. Chỉ đổi nếu lượt xem thấp hơn số đã nhập. Để sửa hoặc tắt, chọn lại các nick, chỉnh ngưỡng hoặc bỏ dấu bật rồi áp dụng.
+   - Sau mỗi lần quét Studio thành công (kể cả quét ngầm lúc đăng), chỉ nick đang chạy và đã gắn nguồn mới được xét. AutoTT chờ hết job render/đăng rồi bốc ngẫu nhiên nguồn cùng quốc gia, còn lượt, chưa cạn và chưa từng gắn cho nick. Nếu kho hết thì giữ nguồn cũ. Tối đa một lần tự đổi mỗi nick mỗi ngày theo giờ máy; kết quả chờ quá 24 giờ không còn hiệu lực.
    - **Tắt tool sạch:** đóng AutoTT (kể cả khi đang quét) sẽ dừng worker hợp tác và ngắt ExpressVPN; **giữ nguyên cấu hình ExpressVPN Split Tunnel** (không tắt, không xóa rules GPM/helper) để lần mở sau dùng ngay. Máy đã cấp đủ quyền tối ưu sẽ không xin UAC mỗi lần mở.
-   - Kênh YouTube không nổ view? Bấm **`🔄 Đổi YT`** để dán link mới hoặc bốc 1-Click từ **Kho Dự Bị** cùng quốc gia — tự động lưu kênh cũ vào sổ lịch sử (không bao giờ gán nhầm lại kênh xịt) và tự reset mốc đo View 7D.
+   - Đổi thủ công: bấm **`🔄 Đổi YT`** để dán link mới hoặc bốc 1-Click từ **Kho Dự Bị** cùng quốc gia. AutoTT lưu lịch sử và đặt lại mốc đo tăng trưởng khi đổi nguồn.
 2. **Kho Kênh YouTube & Chống Đăng Trùng Vĩnh Viễn (`Tab 2`)**
    - Thuật toán Đào Sâu 3 Tầng (`yt-dlp` + `bin/deno.exe` + `youtube_cookies.txt`) kết hợp Cache SQLite siêu tốc.
    - Mọi `video_id` đã Render & Đăng đều lưu cứng `COMPLETED` vĩnh viễn, tuyệt đối không bao giờ đăng lại.
@@ -72,7 +74,7 @@ Máy mới sẽ tự tạo CSDL và cấu hình mặc định ở lần chạy �
 
 - **Build EXE & đóng gói portable:**
   ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_portable.ps1 -Version v1.4.4
+  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package_portable.ps1 -Version v1.4.5
   ```
   Script sẽ chạy PyInstaller theo `AutoTT.spec`, gom runtime sạch (không kèm dữ liệu cá nhân) và tạo file ZIP trong thư mục gốc.
 - **Build EXE nhanh:** chạy `build_exe.bat`.

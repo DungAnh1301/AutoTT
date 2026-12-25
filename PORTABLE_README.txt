@@ -1,4 +1,4 @@
-AutoTT v1.4.4 - BAN PORTABLE (Windows 10/11 64-bit)
+AutoTT v1.4.5 - BAN PORTABLE (Windows 10/11 64-bit)
 ====================================================
 
 CACH CHAY
@@ -6,6 +6,14 @@ CACH CHAY
 1. Giai nen toan bo thu muc AutoTT ra mot noi bat ky (vd: D:\AutoTT).
 2. Mo thu muc AutoTT, chay AutoTT.exe (hoac Run-AutoTT.bat).
 3. Lan dau chay, tool se tu tao database va cau hinh tai thu muc data\.
+
+QUET VIEW KHI UP VA AUTO DOI YOUTUBE
+-------------------------------------
+- Khi Up, tool tu quet View 30D va 7D tu TikTok Studio. Khong can bam Quet View.
+- Auto doi YT mac dinh tat. Tich cac nick, bam Auto doi YT, bat, chon 30D hoac 7D,
+  nhap nguong view chung va bam Ap dung.
+- Chi doi neu view da xac minh thap hon nguong. Cho het render va dang xong moi
+  chon kenh du phong cung quoc gia, toi da mot lan moi nick trong ngay.
 
 TU DONG CAP NHAT
 ----------------
@@ -19,7 +27,7 @@ DA KEM SAN TRONG BO CAI
 - FFmpeg + FFprobe (thu muc bin\)
 - Deno (bin\deno.exe) cho yt-dlp
 - Sing-box + Proxy Engine (proxy_engine\)
-- Quet an View 30D: tool tu copy curl.exe cua Windows thanh temp\autott_curl_helper.exe
+- Quet an View 30D va 7D: tool tu copy curl.exe cua Windows thanh temp\autott_curl_helper.exe
   va chi them helper nay vao ExpressVPN Split Tunnel (khong dung curl he thong).
 
 CAN CAI THEM TREN MAY MOI (DE DUNG DAY DU TINH NANG)

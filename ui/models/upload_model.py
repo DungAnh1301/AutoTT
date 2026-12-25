@@ -131,9 +131,9 @@ def _upload_status_info(item: Dict[str, Any]) -> Tuple[str, str, bool, str]:
 
 
 class UploadQueueTableModel(QAbstractTableModel):
-    """Pure in-memory model for TabUpload's 9-column queue page."""
+    """Pure in-memory model for the upload queue."""
 
-    HEADERS = ["Mã GPM", "Mã VPN", "Nguồn", "Link TikTok", "Follow", "View 30D", "Part", "Trạng Thái", "Mở"]
+    HEADERS = ["Mã GPM", "Mã VPN", "Nguồn", "Link TikTok", "Follow", "View 30D", "Part", "Trạng Thái", "Mở", "View 7D"]
     ROLE_ITEM_DICT = Qt.UserRole + 10
 
     def __init__(self, parent=None):
@@ -249,12 +249,14 @@ class UploadQueueTableModel(QAbstractTableModel):
                 return int(Qt.AlignCenter)
             return None
 
-        if col == 5:
-            checked = item.get("views_30d_checked_at")
+        if col in (5, 9):
+            checked = item.get("views_30d_checked_at" if col == 5 else "studio_views_7d_checked_at")
+            value = item.get("views_7d" if col == 5 else "studio_views_7d")
+            label = self.HEADERS[col]
             if role == Qt.DisplayRole:
-                return f"{int(item.get('views_7d', 0) or 0):,}" if checked else "?"
+                return f"{int(value):,}" if checked and value is not None else "?"
             if role == Qt.ToolTipRole:
-                return f"View 30D đã kiểm tra lúc {checked.replace('T', ' ')}" if checked else "Chưa xác minh đủ 30 ngày. Số cũ vẫn được giữ trong dữ liệu."
+                return f"{label} đã kiểm tra lúc {checked.replace('T', ' ')}" if checked else f"Chưa xác minh {label} từ Studio."
             if role == Qt.ForegroundRole:
                 return QColor("#475569" if is_done else "#e2e8f0")
             if role == Qt.TextAlignmentRole:

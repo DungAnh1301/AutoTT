@@ -45,12 +45,23 @@ from PySide6.QtWidgets import (
 )
 
 from config.settings import BASE_DIR, DEFAULT_GPM_URL, OUTPUTS_DIR, UPLOAD_CFG_FILE, load_app_settings
+from core.safe_file_io import is_local_storage_error, safe_atomic_write_json
 from core.telegram_notifier import telegram_notifier
 from core.uploader import gpm_runtime as v32_gpm
 from core.uploader import vpn_engine as v32_vpn
 from data.db_manager import db_manager
 from ui.ui_throttler import LogBatchBuffer, VirtualizedTableView
 from ui.models.upload_model import UploadQueueTableModel, UploadQueueDelegate
+
+
+def _queue_metrics(account):
+    return {
+        "followers": int(account.get("followers") or 0),
+        "views_7d": int(account.get("views_7d") or 0),
+        "views_30d_checked_at": account.get("views_30d_checked_at"),
+        "studio_views_7d": account.get("studio_views_7d"),
+        "studio_views_7d_checked_at": account.get("studio_views_7d_checked_at"),
+    }
 
 
 def _send_tele(msg: str, photo_path: str = ""):
@@ -143,6 +154,26 @@ class MercedesUploadWorker(QThread):
         try:
             if self._is_stopped:
                 self.task_done.emit(False, "🛑 Đã hủy.", self.slot_idx, self.target_item)
+                return
+
+            # Kiểm tra quyền ghi sổ tiến độ trước khi bật VPN/mở GPM
+            try:
+                from core.uploader import tiktok_studio as v32_turbo_preflight
+                prog_ok, prog_err = v32_turbo_preflight.preflight_upload_progress(self.folder_path)
+            except Exception as exc:
+                prog_ok, prog_err = False, str(exc)
+            if not prog_ok:
+                detail = f"Không ghi được sổ tiến độ: {prog_err}"
+                smart_logger.emit(
+                    f"❌ [LỖI LƯU FILE CỤC BỘ] {detail}. "
+                    "Dừng kênh, giữ nguyên VPN, không tự đăng lại để tránh trùng."
+                )
+                self.task_done.emit(
+                    False,
+                    f"LOCAL_STORAGE_ERROR:{self.ma_note}:{detail}",
+                    self.slot_idx,
+                    self.target_item,
+                )
                 return
 
             # --- GIAI ĐOẠN 1: VPN ---
@@ -280,7 +311,9 @@ class MercedesUploadWorker(QThread):
                 except Exception:
                     pass
 
-            if result == "NEED_LOGIN":
+            if isinstance(result, str) and result.startswith("LOCAL_STORAGE_ERROR"):
+                self.task_done.emit(False, f"LOCAL_STORAGE_ERROR:{self.ma_note}:{result}", self.slot_idx, self.target_item)
+            elif result == "NEED_LOGIN":
                 self.task_done.emit(False, f"NEED_LOGIN:{self.ma_note}", self.slot_idx, self.target_item)
             elif result == "CHROME_CRASHED":
                 self.task_done.emit(False, f"CHROME_CRASHED:{self.ma_note}", self.slot_idx, self.target_item)
@@ -289,7 +322,16 @@ class MercedesUploadWorker(QThread):
             else:
                 self.task_done.emit(False, f"❌ Upload chưa hoàn tất ({result})", self.slot_idx, self.target_item)
         except Exception as exc:
-            self.task_done.emit(False, f"❌ Lỗi worker: {exc}", self.slot_idx, self.target_item)
+            if is_local_storage_error(exc):
+                smart_logger.emit(f"❌ [LỖI LƯU FILE CỤC BỘ] {exc}")
+                self.task_done.emit(
+                    False,
+                    f"LOCAL_STORAGE_ERROR:{self.ma_note}:{exc}",
+                    self.slot_idx,
+                    self.target_item,
+                )
+            else:
+                self.task_done.emit(False, f"❌ Lỗi worker: {exc}", self.slot_idx, self.target_item)
 
 
 class TabUpload(QWidget):
@@ -511,6 +553,9 @@ class TabUpload(QWidget):
         self.table.setColumnWidth(7, 128)
         h.setSectionResizeMode(8, QHeaderView.Fixed)
         self.table.setColumnWidth(8, 38)
+        h.setSectionResizeMode(9, QHeaderView.Interactive)
+        self.table.setColumnWidth(9, 64)
+        h.moveSection(9, 6)
         lqv.addWidget(self.table, 1)
 
         pg_row = QHBoxLayout()
@@ -727,9 +772,7 @@ class TabUpload(QWidget):
             return
         for index, item in enumerate(self.all_folders):
             if item.get("name") == note:
-                item["followers"] = int(account.get("followers") or 0)
-                item["views_7d"] = int(account.get("views_7d") or 0)
-                item["views_30d_checked_at"] = account.get("views_30d_checked_at")
+                item.update(_queue_metrics(account))
                 self.queue_model.notify_row_changed(index - self.current_page * self.page_size)
 
     def _update_live_part_from_log(self, clean_log: str):
@@ -1028,9 +1071,7 @@ class TabUpload(QWidget):
                             "sound_pool_name": sound_pool_name,
                             "source_name": src_name,
                             "source_avatar": src_avatar,
-                            "followers": int(acc_info.get("followers") or 0),
-                            "views_7d": int(acc_info.get("views_7d") or 0),
-                            "views_30d_checked_at": acc_info.get("views_30d_checked_at"),
+                            **_queue_metrics(acc_info),
                             "path": str(target_dir),
                             "root_note_path": str(entry),
                             "tiktok_url": tt_url,
@@ -1108,9 +1149,7 @@ class TabUpload(QWidget):
                             "sound_pool_name": (acc_full.get("sound_pool_name") or "").strip(),
                             "source_name": src_name,
                             "source_avatar": src_avatar,
-                            "followers": int(acc_full.get("followers") or 0),
-                            "views_7d": int(acc_full.get("views_7d") or 0),
-                            "views_30d_checked_at": acc_full.get("views_30d_checked_at"),
+                            **_queue_metrics(acc_full),
                             "path": str(note_dir),
                             "root_note_path": str(note_dir),
                             "tiktok_url": tt_url,
@@ -1144,12 +1183,15 @@ class TabUpload(QWidget):
             self._scan_done_processed = True
             prev_by_name = {x.get("name"): x for x in getattr(self, "all_folders", []) if x.get("name")}
             seen_names = set()
-            for f in folders:
+            for index, f in enumerate(folders):
                 nm = f.get("name")
                 seen_names.add(nm)
                 prev = prev_by_name.get(nm)
                 if prev:
                     if prev.get("in_progress"):
+                        if prev.get("path") != f.get("path"):
+                            folders[index] = prev
+                            continue
                         f["in_progress"] = True
                         f["is_rendering"] = False
                         f["slot_idx"] = prev.get("slot_idx")
@@ -2045,16 +2087,17 @@ class TabUpload(QWidget):
         self.active_regions.pop(slot_idx, None)
 
         ma_note = (target_item or {}).get("name", "N/A")
-        item = next((x for x in self.all_folders if x.get("name") == ma_note), target_item)
+        target_path = (target_item or {}).get("path")
+        item = next((row for row in self.all_folders
+                     if row.get("name") == ma_note and row.get("path") == target_path), target_item)
+        bind = {}
         if item:
             item["in_progress"] = False
             item.pop("slot_idx", None)
             try:
                 bind = db_manager.find_account_by_note(ma_note) or {}
                 if success and bind:
-                    item["followers"] = int(bind.get("followers") or 0)
-                    item["views_7d"] = int(bind.get("views_7d") or 0)
-                    item["views_30d_checked_at"] = bind.get("views_30d_checked_at")
+                    item.update(_queue_metrics(bind))
                     item["tiktok_url"] = bind.get("tiktok_url") or item.get("tiktok_url", "")
                 if bind.get("pinned_vpn_slug"):
                     item["pinned_vpn_slug"] = bind["pinned_vpn_slug"]
@@ -2085,6 +2128,19 @@ class TabUpload(QWidget):
                 self._mark_error(item, "CAN_DANG_NHAP_LAI.txt", "need_login", msg)
                 if not quiet_pipeline_tele:
                     _send_tele(f"⚠️ <b>[CẦN LOGIN - KÊNH {cur_idx_try}/{tot_ch}]</b> Note: <code>{ma_note}</code>")
+            elif "LOCAL_STORAGE_ERROR" in msg:
+                # Lỗi ổ đĩa/quyền ghi file cục bộ: KHÔNG phải lỗi VPN -> không đổi IP, không tự chạy lại (tránh đăng trùng)
+                self._mark_error(item, "LOG_LOI_DANG.txt", "error_skipped", msg)
+                self.log(
+                    f"🛑 [LỖI LƯU FILE CỤC BỘ] '{ma_note}': {msg} "
+                    "— giữ nguyên VPN, KHÔNG đổi IP, KHÔNG tự đăng lại để tránh trùng."
+                )
+                if not quiet_pipeline_tele:
+                    _send_tele(
+                        f"🛑 <b>[LỖI LƯU FILE CỤC BỘ - KÊNH {cur_idx_try}/{tot_ch}]</b> Note: <code>{ma_note}</code>\n"
+                        f"• Chi tiết: {msg}\n"
+                        f"• Không đổi VPN, không tự đăng lại để tránh đăng trùng."
+                    )
             elif "CHROME_CRASHED" in msg:
                 # [PORT TOOL UP XÀO] Chrome/Driver bị đóng đột ngột: mở lại GPM và chạy nối tiếp từ Part đang dở
                 # nhờ sổ tiến độ TIEN_DO_DANG_VIDEO.json, tuyệt đối không đổi VPN oan.
@@ -2179,17 +2235,19 @@ class TabUpload(QWidget):
                                         pdata.pop(k_del, None)
                                         changed_p = True
                                 if changed_p:
-                                    if pdata:
-                                        tmp_pf = str(prog_f) + ".tmp"
-                                        Path(tmp_pf).write_text(json.dumps(pdata, ensure_ascii=False, indent=2), encoding="utf-8")
-                                        os.replace(tmp_pf, str(prog_f))
-                                    else:
-                                        prog_f.unlink(missing_ok=True)
+                                    safe_atomic_write_json(prog_f, pdata)
                         except Exception:
                             pass
                 # Ghi mốc đã đăng hôm nay vào SQLite DB & chỉ chốt COMPLETED đúng thư mục video vừa đăng
                 try:
                     db_manager.mark_account_uploaded_today(ma_note, output_folder=str(p_resolved))
+                    if bind.get("id"):
+                        try:
+                            swap = db_manager.auto_swap_low_views_account(bind["id"])
+                            if swap.get("message"):
+                                self.log(f"[AUTO ĐỔI YT] [{ma_note}] {swap['message']}")
+                        except Exception as exc:
+                            self.log(f"⚠️ [AUTO ĐỔI YT] [{ma_note}] {exc}")
                     self.account_uploaded_signal.emit(ma_note)
                 except Exception:
                     pass

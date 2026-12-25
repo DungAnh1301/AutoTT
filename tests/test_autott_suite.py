@@ -3,6 +3,7 @@
 End-to-End Automated Test Suite for AutoTT v1.1 (Post 3-AI Audit).
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -594,10 +595,9 @@ class TestAutoTTPostAudit(unittest.TestCase):
         sample_payload = {"pv_history": daily_video_views(19), "vv_history": daily_video_views(2580)}
         self.assertEqual(collector.parse_studio_insights({"ok": True, "data": sample_payload})[0], 2580)
 
-        # 2. Kiểm tra nhãn cột bảng Nick TikTok và Upload đã đổi sang View 30D
         from ui.models.upload_model import UploadQueueTableModel
-        self.assertIn("View 30D", UploadQueueTableModel.HEADERS)
-        self.assertNotIn("View 7D", UploadQueueTableModel.HEADERS)
+        self.assertEqual(UploadQueueTableModel.HEADERS[5], "View 30D")
+        self.assertIn("View 7D", UploadQueueTableModel.HEADERS)
 
 
     def test_22_upload_scans_before_quit_and_preserves_missing_views(self):
@@ -692,6 +692,8 @@ class TestAutoTTPostAudit(unittest.TestCase):
                 self.assertEqual(row["views_7d"], 999)
                 scan.poll(driver)
                 self.assertEqual(row["views_7d"], 0)
+                self.assertEqual(row["studio_views_7d"], 0)
+                self.assertTrue(row["studio_views_7d_checked_at"])
                 self.assertEqual(row["followers"], 78)
                 tab.queue_model.notify_row_changed.assert_called_once_with(0)
                 driver.quit.assert_not_called()
@@ -716,7 +718,7 @@ class TestAutoTTPostAudit(unittest.TestCase):
             scan.poll(driver)
             fallback.assert_not_called()
             self.assertTrue(tiktok_studio._finish_successful_upload("US-01", driver, log, scan))
-            fallback.assert_called_once_with("US-01", driver, log_func=log)
+            fallback.assert_called_once_with("US-01", driver, log_func=log, upload_account=scan.account)
 
 
     def test_27_reject_ambiguous_partial_and_stale_views(self):
@@ -1423,6 +1425,7 @@ class TestAutoTTPostAudit(unittest.TestCase):
             saved = database.get_tiktok_account(acc_id)
             self.assertEqual(saved["followers"], 35)
             self.assertEqual(saved["views_7d"], expected_views)
+            self.assertEqual(saved["studio_views_7d"], sum(range(51, 58)))
             self.assertEqual(saved["video_count"], 12)
             self.assertTrue(saved["views_30d_checked_at"])
             vpn_guard.assert_called_once()
@@ -1658,6 +1661,165 @@ class TestAutoTTPostAudit(unittest.TestCase):
         self.assertEqual(calls, [1])
         self.assertEqual(done, [(1, 0)])
         worker_disc.assert_called_once()
+
+    def test_45_local_storage_permission_errors_fallback_without_losing_data(self):
+        from unittest.mock import patch
+        from core import safe_file_io
+        from core.uploader import tiktok_studio, vpn_engine
+        import config.settings as settings
+
+        self.assertTrue(safe_file_io.is_local_storage_error(PermissionError(13, "Access is denied")))
+        self.assertFalse(safe_file_io.is_local_storage_error(ConnectionResetError("connection reset")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            outputs = tp / "outputs"
+            outputs.mkdir()
+            progress = outputs / "TIEN_DO_DANG_VIDEO.json"
+            progress.write_text(
+                json.dumps({"US-OLD-1": {"videos": ["old.mp4"], "posted_files": []}}),
+                encoding="utf-8",
+            )
+            saved_entry = {"videos": ["Part 1.mp4"], "posted_files": ["Part 1.mp4"]}
+            progress_data = {"US-NEW-1": saved_entry}
+
+            with patch.object(
+                safe_file_io.os,
+                "replace",
+                side_effect=PermissionError(13, "Access is denied", "TIEN_DO_DANG_VIDEO.json"),
+            ):
+                tiktok_studio._merge_and_write_progress(
+                    str(progress), "US-NEW-1", saved_entry, progress_data,
+                )
+                ok, err = safe_file_io.preflight_writable_file(progress)
+            self.assertTrue(ok, err)
+            persisted = json.loads(progress.read_text(encoding="utf-8"))
+            self.assertIn("US-OLD-1", persisted)
+            self.assertEqual(persisted["US-NEW-1"]["posted_files"], ["Part 1.mp4"])
+            self.assertFalse(any(p.name.endswith(".tmp") for p in outputs.iterdir()))
+
+            settings_file = tp / "app_settings.json"
+            settings_file.write_text(json.dumps({"render_threads": 1}), encoding="utf-8")
+            render_file = tp / "render_config.json"
+            render_file.write_text(json.dumps({"split_count": "3~5"}), encoding="utf-8")
+            with (
+                patch.object(settings, "SETTINGS_FILE", settings_file),
+                patch.object(settings, "RENDER_CFG_FILE", render_file),
+                patch.object(safe_file_io.os, "replace", side_effect=PermissionError(13, "Access is denied")),
+            ):
+                self.assertTrue(settings.save_app_settings({"render_threads": 4}))
+                self.assertTrue(settings.save_render_config({"split_count": "2~3"}))
+            self.assertEqual(json.loads(settings_file.read_text(encoding="utf-8"))["render_threads"], 4)
+            self.assertEqual(json.loads(render_file.read_text(encoding="utf-8"))["split_count"], "2~3")
+
+            weights_file = tp / "vpn_daily_weights.json"
+            weights_file.write_text("{}", encoding="utf-8")
+            with (
+                patch.object(vpn_engine, "get_daily_weights_file", return_value=weights_file),
+                patch.object(safe_file_io.os, "replace", side_effect=PermissionError(13, "Access is denied")),
+            ):
+                vpn_engine._save_daily_weights({"date": "2026-12-25", "weights": {"US": 1.0}})
+            self.assertEqual(
+                json.loads(weights_file.read_text(encoding="utf-8")),
+                {"date": "2026-12-25", "weights": {"US": 1.0}},
+            )
+            self.assertFalse(any(p.name.endswith(".tmp") for p in tp.iterdir()))
+
+            # Nếu cả replace lẫn ghi đè trực tiếp đều bị chặn -> báo LocalStorageError rõ ràng
+            with (
+                patch.object(safe_file_io.os, "replace", side_effect=PermissionError(13, "Access is denied")),
+                patch.object(safe_file_io, "_write_in_place", side_effect=PermissionError(13, "Access is denied")),
+            ):
+                with self.assertRaises(tiktok_studio.LocalStorageError):
+                    tiktok_studio._merge_and_write_progress(
+                        str(progress), "US-NEW-2", {"videos": [], "posted_files": []}, {},
+                    )
+                ok2, _err2 = safe_file_io.preflight_writable_file(progress)
+            self.assertFalse(ok2)
+
+    def test_46_local_storage_error_skips_vpn_switch_and_duplicate_retry(self):
+        import time
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from PySide6.QtWidgets import QApplication
+        from core import safe_file_io
+        from core.uploader import tiktok_studio
+        from ui import tab_upload
+
+        _app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "outputs"
+            d = root / "US-91-1" / "vid"
+            d.mkdir(parents=True)
+            (d / "Part 1.mp4").write_bytes(b"mp4")
+            progress = root / "TIEN_DO_DANG_VIDEO.json"
+            progress.write_text(json.dumps({"US-OLD-1": {"videos": []}}), encoding="utf-8")
+
+            with patch.object(safe_file_io.os, "replace", side_effect=PermissionError(13, "Access is denied")):
+                ok, err = tiktok_studio.preflight_upload_progress(str(d))
+            self.assertTrue(ok, err)
+            self.assertEqual(json.loads(progress.read_text(encoding="utf-8")), {"US-OLD-1": {"videos": []}})
+
+            item = {
+                "name": "US-91-1",
+                "path": str(d),
+                "in_progress": True,
+                "so_part": 1,
+                "_upload_started_ts": time.monotonic(),
+            }
+            worker = tab_upload.MercedesUploadWorker(
+                "US-91-1",
+                "ExpressVPN CLI",
+                str(d),
+                "http://127.0.0.1:19995",
+                schedule_days=2,
+                slot_idx=1,
+                total_slots=1,
+                target_item=item,
+            )
+            done = []
+            worker.task_done.connect(lambda success, msg, slot, target: done.append((success, msg, slot, target)))
+            with (
+                patch.object(tiktok_studio, "preflight_upload_progress", return_value=(False, "Access is denied")),
+                patch.object(tab_upload.v32_vpn, "start_vpn_stage") as vpn_stage,
+            ):
+                worker.run()
+            vpn_stage.assert_not_called()
+            self.assertFalse(done[0][0])
+            self.assertIn("LOCAL_STORAGE_ERROR", done[0][1])
+
+            fake = SimpleNamespace(
+                workers={},
+                active_regions={},
+                all_folders=[item],
+                is_running_batch=False,
+                log=Mock(),
+                render_page=Mock(),
+                _sort_folders=Mock(),
+                _mark_error=Mock(),
+                _get_batch_total_channels=Mock(return_value=1),
+                _is_overlapped_pipeline_mode=Mock(return_value=False),
+                _retire_worker=Mock(),
+            )
+            with (
+                patch.object(tab_upload.db_manager, "find_account_by_note", return_value={}),
+                patch.object(tab_upload, "_send_tele", Mock()) as tele,
+                patch.object(tab_upload.v32_vpn, "mark_current_vpn_failed") as mark_vpn,
+            ):
+                tab_upload.TabUpload.on_worker_finished(
+                    fake,
+                    False,
+                    "LOCAL_STORAGE_ERROR:US-91-1:Access is denied",
+                    1,
+                    item,
+                )
+            mark_vpn.assert_not_called()
+            fake._mark_error.assert_called_once()
+            mark_args = fake._mark_error.call_args[0]
+            self.assertEqual(mark_args[1], "LOG_LOI_DANG.txt")
+            self.assertEqual(mark_args[2], "error_skipped")
+            self.assertNotIn("upload_retries", item)
+            tele.assert_called_once()
 
 
 if __name__ == "__main__":

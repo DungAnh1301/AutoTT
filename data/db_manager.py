@@ -13,7 +13,7 @@ import os
 import sqlite3
 import threading
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -389,6 +389,12 @@ class DatabaseManager:
             ])
             _ensure_cols("tiktok_accounts", [
                 ("views_30d_checked_at", "TEXT DEFAULT ''"),
+                ("studio_views_7d", "INTEGER"),
+                ("studio_views_7d_checked_at", "TEXT DEFAULT ''"),
+                ("auto_swap_metric", "TEXT DEFAULT ''"),
+                ("auto_swap_threshold", "INTEGER DEFAULT 0"),
+                ("auto_swap_pending_at", "TEXT DEFAULT ''"),
+                ("auto_swap_last_day", "TEXT DEFAULT ''"),
                 ("ai_content_fit", "TEXT DEFAULT ''"),
                 ("ai_key_suggestions", "TEXT DEFAULT ''"),
                 ("ai_analyzed_at", "TEXT DEFAULT ''"),
@@ -907,6 +913,7 @@ class DatabaseManager:
                     """
                     UPDATE tiktok_accounts
                     SET last_youtube_channel_id = COALESCE(youtube_channel_id, last_youtube_channel_id),
+                        auto_swap_pending_at = '',
                         youtube_channel_id = NULL
                     WHERE id = ?
                     """,
@@ -1014,6 +1021,7 @@ class DatabaseManager:
                     UPDATE tiktok_accounts
                     SET youtube_channel_id = ?,
                         last_youtube_channel_id = ?,
+                        auto_swap_pending_at = '',
                         country_code = ?,
                         status = ?,
                         source_change_count = ?,
@@ -1043,6 +1051,7 @@ class DatabaseManager:
                     UPDATE tiktok_accounts
                     SET youtube_channel_id = ?,
                         last_youtube_channel_id = ?,
+                        auto_swap_pending_at = CASE WHEN youtube_channel_id IS NULL THEN '' ELSE auto_swap_pending_at END,
                         country_code = ?,
                         status = ?
                     WHERE id = ?
@@ -1109,7 +1118,9 @@ class DatabaseManager:
             "channel": self.get_youtube_channel(yt_id),
         }
 
-    def swap_account_to_reserve_channel(self, account_id: int, reason: str = "low_views_auto_swap") -> Dict[str, Any]:
+    def swap_account_to_reserve_channel(
+        self, account_id: int, reason: str = "low_views_auto_swap", *, expected_source_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """
         1-Click tự bốc 1 Kênh YouTube từ Kho Dự Bị cùng Quốc gia (chưa từng dùng cho nick này, chưa cạn video)
         để thay thế ngay cho kênh đang không nổ view!
@@ -1126,42 +1137,110 @@ class DatabaseManager:
         max_cycles = int(load_app_settings().get("max_channel_cycles", 3) or 3)
 
         with self._write_lock, self.get_connection() as conn:
-            c = conn.cursor()
-            # Ưu tiên kênh dự bị cùng quốc gia, đang rảnh (không gắn nick khác), chưa cạn video, ít vòng xoay nhất, chưa từng gắn nick này
-            cand = c.execute(
-                """
-                SELECT yc.*
-                FROM youtube_channels yc
-                WHERE UPPER(yc.country_code) = ?
-                  AND yc.pool_status <> 'discarded'
-                  AND yc.is_exhausted = 0
-                  AND COALESCE(yc.cycle_count, 0) < ?
-                  AND NOT EXISTS (SELECT 1 FROM tiktok_accounts a WHERE a.youtube_channel_id = yc.id)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM account_channel_links acl
-                      WHERE acl.account_id = ? AND acl.youtube_channel_id = yc.id
-                  )
-                ORDER BY COALESCE(yc.cycle_count, 0) ASC, yc.id ASC
-                LIMIT 1
-                """,
-                (cc, max_cycles, account_id),
-            ).fetchone()
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            source_id = expected_source_id if expected_source_id is not None else acc.get("youtube_channel_id")
+            if not conn.execute(
+                "SELECT 1 FROM tiktok_accounts WHERE id = ? AND youtube_channel_id IS ?", (account_id, source_id),
+            ).fetchone():
+                return {"success": False, "message": "Nguồn YouTube đã thay đổi. Giữ nguyên nguồn mới."}
+            return self._swap_to_reserve(conn.cursor(), account_id, cc, max_cycles, reason)
 
-            if not cand:
-                return {
-                    "success": False,
-                    "message": f"Kho Dự Bị quốc gia [{cc}] đã hết kênh mới chưa từng dùng cho nick này! Hãy nạp thêm link YouTube dự bị.",
-                }
-
-            new_yt_id = int(cand["id"])
-            self._apply_youtube_channel_transition(c, [account_id], new_yt_id, reason=reason, same_country_only=True)
+    def _swap_to_reserve(self, cursor, account_id, country, max_cycles, reason, *, randomize=False):
+        ordering = "RANDOM()" if randomize else "COALESCE(yc.cycle_count, 0) ASC, yc.id ASC"
+        candidate = cursor.execute(
+            f"""
+            SELECT yc.id, yc.name, yc.channel_url FROM youtube_channels yc
+            WHERE UPPER(yc.country_code) = ?
+              AND yc.pool_status <> 'discarded'
+              AND yc.is_exhausted = 0
+              AND COALESCE(yc.cycle_count, 0) < ?
+              AND NOT EXISTS (SELECT 1 FROM tiktok_accounts a WHERE a.youtube_channel_id = yc.id)
+              AND NOT EXISTS (
+                  SELECT 1 FROM account_channel_links acl
+                  WHERE acl.account_id = ? AND acl.youtube_channel_id = yc.id
+              )
+            ORDER BY {ordering} LIMIT 1
+            """,
+            (country, max_cycles, account_id),
+        ).fetchone()
+        if not candidate:
             return {
-                "success": True,
-                "youtube_channel_id": new_yt_id,
-                "channel_name": cand["name"],
-                "channel_url": cand["channel_url"],
-                "message": f"Đã đổi sang kênh dự bị: {cand['name']} ({cc})",
+                "success": False,
+                "message": f"Kho Dự Bị quốc gia [{country}] đã hết kênh mới chưa từng dùng cho nick này! Hãy nạp thêm link YouTube dự bị.",
             }
+        new_yt_id = int(candidate["id"])
+        self._apply_youtube_channel_transition(cursor, [account_id], new_yt_id, reason=reason, same_country_only=True)
+        return {
+            "success": True,
+            "youtube_channel_id": new_yt_id,
+            "channel_name": candidate["name"],
+            "channel_url": candidate["channel_url"],
+            "message": f"Đã đổi sang kênh dự bị: {candidate['name']} ({country})",
+        }
+
+    def configure_auto_youtube_swap(self, account_ids: List[int], metric: str, threshold: int) -> int:
+        if metric not in ("", "7d", "30d"):
+            raise ValueError("Chỉ được chọn View 30D hoặc View 7D.")
+        if metric and (type(threshold) is not int or not 1 <= threshold <= 2_147_483_647):
+            raise ValueError("Ngưỡng view phải là số nguyên dương.")
+        selected = list(dict.fromkeys(int(account_id) for account_id in account_ids if account_id))
+        if not selected:
+            return 0
+        with self._write_lock, self.get_connection() as conn:
+            return conn.executemany(
+                "UPDATE tiktok_accounts SET auto_swap_metric = ?, auto_swap_threshold = ?, "
+                "auto_swap_pending_at = '' WHERE id = ?",
+                [(metric, threshold if metric else 0, account_id) for account_id in selected],
+            ).rowcount
+
+    def auto_swap_low_views_account(self, account_id: int) -> Dict[str, Any]:
+        with self._write_lock, self.get_connection() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.cursor()
+            now = datetime.now()
+            today = now.date().isoformat()
+            account = cursor.execute(
+                """
+                SELECT a.auto_swap_metric, a.auto_swap_threshold, a.auto_swap_last_day, a.auto_swap_pending_at,
+                       a.views_7d, a.studio_views_7d, a.views_30d_checked_at, a.studio_views_7d_checked_at,
+                       a.status, a.followers, yc.country_code
+                FROM tiktok_accounts a JOIN youtube_channels yc ON yc.id = a.youtube_channel_id
+                WHERE a.id = ? AND a.auto_swap_pending_at <> ''
+                """, (account_id,),
+            ).fetchone()
+            if not account:
+                return {"success": False}
+            metric = account["auto_swap_metric"]
+            views = account["studio_views_7d"] if metric == "7d" else account["views_7d"]
+            verified_at = account["studio_views_7d_checked_at"] if metric == "7d" else account["views_30d_checked_at"]
+            threshold = account["auto_swap_threshold"]
+            country = (account["country_code"] or "").strip().upper()
+            eligible = (
+                metric in ("7d", "30d") and views is not None and 0 <= views < threshold
+                and verified_at == account["auto_swap_pending_at"]
+                and (now - timedelta(days=1)).isoformat() < account["auto_swap_pending_at"] <= now.isoformat()
+                and account["auto_swap_last_day"] != today and country
+                and account["status"] in ("ready", "running") and account["followers"] < 10000
+            )
+            if eligible and cursor.execute(
+                "SELECT 1 FROM video_jobs WHERE account_id = ? "
+                "AND state IN ('RESERVED','DOWNLOADING','RENDERING','READY','UPLOADING') LIMIT 1",
+                (account_id,),
+            ).fetchone():
+                return {"success": False, "deferred": True, "message": "Chờ render và đăng xong để đổi nguồn."}
+            cursor.execute("UPDATE tiktok_accounts SET auto_swap_pending_at = '' WHERE id = ?", (account_id,))
+            if not eligible:
+                return {"success": False}
+            max_cycles = int(load_app_settings().get("max_channel_cycles", 3) or 3)
+            result = self._swap_to_reserve(
+                cursor, account_id, country, max_cycles, f"auto_low_views_{metric}", randomize=True,
+            )
+            if result["success"]:
+                cursor.execute("UPDATE tiktok_accounts SET auto_swap_last_day = ? WHERE id = ?", (today, account_id))
+            result["message"] = f"View {metric.upper()}: {views:,} < {threshold:,}. {result['message']}"
+            return result
 
     def get_account_channel_history(self, account_id: int) -> List[Dict[str, Any]]:
         with self.get_connection() as conn:
@@ -1184,6 +1263,7 @@ class DatabaseManager:
     def _account_select_sql(self, where_clause: str = "1=1") -> str:
         return f"""
             SELECT a.*,
+                   CASE WHEN a.views_30d_checked_at <> '' THEN a.views_7d END AS views_30d,
                    a.youtube_channel_id AS source_group_id,
                    yc.name AS source_group_name,
                    yc.channel_url AS youtube_channel_url,
@@ -1333,6 +1413,7 @@ class DatabaseManager:
             ("followers", int(followers) if followers is not None else None),
             ("views_7d", int(views_7d) if views_7d is not None else None),
             ("views_30d_checked_at", "" if views_7d is not None else None),
+            ("auto_swap_pending_at", "" if views_7d is not None or status in ("paused", "graduated", "soaking", "reserve") else None),
             ("status", status if status is not None else None),
             ("country_code", country_code.strip().upper() if country_code is not None else None),
             ("pinned_vpn_slug", pinned_vpn_slug.strip().lower() if pinned_vpn_slug is not None else None),
@@ -1723,21 +1804,33 @@ class DatabaseManager:
         tiktok_url: Optional[str] = None,
         video_count: Optional[int] = None,
         views_30d: Optional[int] = None,
+        studio_views_7d: Optional[int] = None,
+        expected_source_id: Any = "NO_CHANGE",
     ) -> bool:
+        if any(value is not None and (type(value) is not int or value < 0) for value in (views_30d, studio_views_7d)):
+            raise ValueError("Số lượt xem Studio không hợp lệ.")
         if views_30d is not None:
             views_7d = views_30d
-        today_str = datetime.now().strftime("%Y-%m-%d")
+        now = datetime.now()
+        today_str = now.date().isoformat()
+        checked_at = now.isoformat(timespec="seconds")
         with self._write_lock, self.get_connection() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             c = conn.cursor()
             cur = c.execute(
-                "SELECT followers, views_7d, prev_followers, prev_views_7d, metrics_baseline_date, views_30d_checked_at FROM tiktok_accounts WHERE id = ?",
+                "SELECT followers, views_7d, prev_followers, prev_views_7d, metrics_baseline_date, views_30d_checked_at, "
+                "youtube_channel_id, auto_swap_metric, auto_swap_threshold, auto_swap_last_day, status "
+                "FROM tiktok_accounts WHERE id = ?",
                 (int(account_id),),
             ).fetchone()
+            if cur is None:
+                return False
 
             updates = ["last_sync = CURRENT_TIMESTAMP"]
             params: List[Any] = []
 
-            if cur is not None and (followers is not None or views_7d is not None):
+            if followers is not None or views_7d is not None:
                 old_fl = int(cur["followers"] or 0)
                 old_v7 = int(cur["views_7d"] or 0)
                 base_fl = int(cur["prev_followers"] or 0)
@@ -1765,7 +1858,22 @@ class DatabaseManager:
 
             if views_7d is not None:
                 updates.append("views_30d_checked_at = ?")
-                params.append(datetime.now().isoformat(timespec="seconds") if views_30d is not None else "")
+                params.append(checked_at if views_30d is not None else "")
+            if studio_views_7d is not None:
+                updates.extend(["studio_views_7d = ?", "studio_views_7d_checked_at = ?"])
+                params.extend([studio_views_7d, checked_at])
+            metric = cur["auto_swap_metric"]
+            selected = {"30d": views_30d, "7d": studio_views_7d}.get(metric)
+            active = (status or cur["status"]) in ("running", "ready")
+            if selected is not None or (metric == "30d" and views_7d is not None) or not active:
+                pending = (
+                    selected is not None and selected < cur["auto_swap_threshold"]
+                    and cur["youtube_channel_id"] and expected_source_id in ("NO_CHANGE", cur["youtube_channel_id"])
+                    and cur["auto_swap_last_day"] != today_str and cur["status"] not in ("paused", "graduated", "soaking")
+                    and active
+                )
+                updates.append("auto_swap_pending_at = ?")
+                params.append(checked_at if pending else "")
 
             for col, val in [
                 ("followers", int(followers) if followers is not None else None),
@@ -1923,7 +2031,12 @@ class DatabaseManager:
         title = str(video_info.get("title_original") or video_info.get("title") or vid).strip()
 
         with self._write_lock, self.get_connection() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             c = conn.cursor()
+            current = c.execute("SELECT youtube_channel_id FROM tiktok_accounts WHERE id = ?", (account_id,)).fetchone()
+            if current and current["youtube_channel_id"] not in (None, int(youtube_channel_id)):
+                raise ValueError(f"Nguồn YouTube của [{account_note}] đã thay đổi. Bỏ qua video từ nguồn cũ.")
             if not is_recycled:
                 if global_dedupe:
                     dup = c.execute(

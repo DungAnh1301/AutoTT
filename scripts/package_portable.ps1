@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v1.4.4",
+    [string]$Version = "v1.4.5",
     [string]$StageRoot = (Join-Path $env:TEMP "AutoTT_portable_stage"),
     [string]$OutZip = "",
     [switch]$SkipBuild,
@@ -109,18 +109,34 @@ try {
     ) | Set-Content -Encoding ASCII (Join-Path $stage "Run-AutoTT.bat")
 
     Write-Host "[5/5] Creating ZIP archive..."
-    if (Test-Path $OutZip) { Remove-Item -Force $OutZip }
+    $tmpZip = Join-Path $env:TEMP ("AutoTT-portable-" + [guid]::NewGuid().ToString("N") + ".zip")
     $sevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
     Push-Location $StageRoot
     try {
         if ($sevenZip) {
-            & $sevenZip.Source a -tzip -mx=5 -mmt=on $OutZip "AutoTT" | Out-Null
+            & $sevenZip.Source a -tzip -mx=5 -mmt=on $tmpZip "AutoTT" | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
         } else {
-            Compress-Archive -Path (Join-Path $StageRoot "AutoTT") -DestinationPath $OutZip -CompressionLevel Optimal
+            Compress-Archive -Path (Join-Path $StageRoot "AutoTT") -DestinationPath $tmpZip -CompressionLevel Optimal
         }
     } finally {
         Pop-Location
+    }
+    if (Test-Path $OutZip) {
+        try { Remove-Item -Force $OutZip -ErrorAction Stop } catch {}
+    }
+    if (Test-Path $OutZip) {
+        # Windows ACL may allow overwriting file contents while denying delete/replace.
+        $srcStream = [System.IO.File]::OpenRead($tmpZip)
+        try {
+            $dstStream = [System.IO.File]::Open($OutZip, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+            try { $srcStream.CopyTo($dstStream) } finally { $dstStream.Dispose() }
+        } finally {
+            $srcStream.Dispose()
+        }
+        Remove-Item -Force $tmpZip -ErrorAction SilentlyContinue
+    } else {
+        Move-Item -Force $tmpZip $OutZip
     }
 
     $mb = [math]::Round((Get-Item $OutZip).Length / 1MB, 1)

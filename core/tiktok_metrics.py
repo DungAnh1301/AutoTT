@@ -619,53 +619,41 @@ class TikTokMetricsCollector:
         if history is None:
             history = payload.get("video_views")
         target_days = int(target_days or cls._INSIGHT_TARGET_DAYS)
-        if not isinstance(history, list) or len(history) < target_days:
+        if target_days <= 0 or not isinstance(history, list) or len(history) < target_days:
             return None
-        expected_days = {today - timedelta(days=offset) for offset in range(1, target_days + 1)}
-        parsed = []
-        has_date_field = False
-        for entry in history:
-            if not isinstance(entry, dict):
-                return None
-            raw_date = entry.get("date", entry.get("time", entry.get("timestamp", "")))
-            if raw_date not in (None, ""):
-                has_date_field = True
-            raw_value = entry.get("value", entry.get("count"))
-            if raw_value is None:
-                # API thật trả {"status": 2} cho ngày chưa có số liệu -> không có value
-                if "status" not in entry:
+        if not all(isinstance(entry, dict) for entry in history):
+            return None
+        if any(key in entry for entry in history for key in ("date", "time", "timestamp")):
+            first_day = today - timedelta(days=target_days)
+            by_day = {}
+            for entry in history:
+                day = cls._parse_insight_day(entry.get("date", entry.get("time", entry.get("timestamp"))))
+                if day is None:
                     return None
-                value = None
-            elif not re.fullmatch(r"[0-9]{1,15}", str(raw_value)):
+                if first_day <= day < today:
+                    if day in by_day:
+                        return None
+                    by_day[day] = entry
+            if len(by_day) != target_days:
                 return None
-            else:
-                value = int(raw_value)
-            parsed.append((cls._parse_insight_day(raw_date), value))
+            window = by_day.values()
+        else:
+            end = len(history)
+            while end and str(history[end - 1].get("status")) == "2":
+                end -= 1
+                if len(history) - end > 2:
+                    return None
+            if end < target_days:
+                return None
+            window = history[end - target_days:end]
 
-        if has_date_field:
-            if any(day is None for day, _ in parsed):
+        total = 0
+        for entry in window:
+            raw_value = entry.get("value", entry.get("count"))
+            if str(entry.get("status", 0)) != "0" or not re.fullmatch(r"[0-9]{1,15}", str(raw_value)):
                 return None
-            days = [day for day, _ in parsed]
-            if len(set(days)) != len(days):
-                return None
-            if not expected_days.issubset(set(days)):
-                return None
-            return sum(value for day, value in parsed if day in expected_days and value is not None)
-
-        # Payload thật của /aweme/v2/data/insight/ không kèm cột ngày.
-        # Studio frontend: đếm số dòng non-OK ở CUỐI mảng, bỏ tối đa 2 dòng,
-        # rồi cộng 30 dòng OK gần nhất (value thiếu tính 0).
-        trailing_non_ok = 0
-        for entry in reversed(history):
-            if entry.get("status", 0) in (0, "0"):
-                break
-            trailing_non_ok += 1
-        trim = min(trailing_non_ok, 2)
-        ready = parsed[:-trim] if trim else parsed
-        if len(ready) < target_days:
-            return None
-        window = ready[-target_days:]
-        return sum(value for _, value in window if value is not None)
+            total += int(raw_value)
+        return total
 
     _INSIGHT_SCRIPT = """
         (async () => {
@@ -705,24 +693,30 @@ class TikTokMetricsCollector:
             const done = result => { window.__autoTTInsights = result; };
         """ + self._INSIGHT_SCRIPT)
 
-    def parse_studio_insights(self, result) -> Tuple[Optional[int], Optional[int]]:
+    def parse_studio_insight_metrics(self, result) -> Dict[str, Optional[int]]:
+        metrics = {"views_30d": None, "views_7d": None, "followers": None}
         if not isinstance(result, dict) or not result.get("ok"):
-            return None, None
+            return metrics
         data = result.get("data")
         if not isinstance(data, dict) or data.get("status_code", 0) not in (0, "0"):
-            return None, None
-        followers = None
+            return metrics
         follower_data = data.get("follower_num")
         if isinstance(follower_data, dict):
             try:
-                followers = max(0, int(float(follower_data.get("value"))))
+                metrics["followers"] = max(0, int(float(follower_data.get("value"))))
             except (ValueError, TypeError, OverflowError):
                 pass
         try:
             today = date.fromisoformat(result["today"]) if "today" in result else date.today()
         except (TypeError, ValueError):
-            return None, followers
-        return self.parse_video_views_30d(data, today), followers
+            return metrics
+        metrics["views_30d"] = self.parse_video_views_30d(data, today)
+        metrics["views_7d"] = self.parse_video_views_30d(data, today, target_days=7)
+        return metrics
+
+    def parse_studio_insights(self, result) -> Tuple[Optional[int], Optional[int]]:
+        metrics = self.parse_studio_insight_metrics(result)
+        return metrics["views_30d"], metrics["followers"]
 
     _INSIGHT_DIRECT_REFERER = (
         'https://www.tiktok.com/tiktokstudio/analytics/'
@@ -821,25 +815,26 @@ class TikTokMetricsCollector:
         status_code = payload.get("status_code")
         status_msg = str(payload.get("status_msg") or "").strip()
         if http_status == 200 and status_code in (0, "0"):
-            views_30d, followers = self.parse_studio_insights({
+            metrics = self.parse_studio_insight_metrics({
                 "ok": True,
                 "data": payload,
                 "today": date.today().isoformat(),
             })
-            if views_30d is not None:
+            if metrics["views_30d"] is not None or metrics["views_7d"] is not None:
                 return {
                     "ok": True,
                     "http_status": 200,
                     "status_code": status_code,
-                    "views_30d": views_30d,
-                    "followers": followers,
+                    "views_30d": metrics["views_30d"],
+                    "studio_views_7d": metrics["views_7d"],
+                    "followers": metrics["followers"],
                 }
             return {
                 "ok": False,
                 "http_status": http_status,
                 "status_code": status_code,
                 "needs_gpm": True,
-                "error": "API insight không trả đủ 30 ngày hợp lệ",
+                "error": "API insight không trả đủ 7 hoặc 30 ngày hợp lệ",
             }
         needs_gpm = bool(
             http_status in (401, 403)
@@ -855,15 +850,15 @@ class TikTokMetricsCollector:
             "error": f"TikTok insight thất bại (HTTP {http_status}, {detail})",
         }
 
-    def _fetch_studio_views_30d_via_api(self, driver) -> Tuple[Optional[int], Optional[int]]:
+    def _fetch_studio_insight_metrics(self, driver) -> Dict[str, Optional[int]]:
         try:
             result = driver.execute_async_script(
                 "const done = arguments[arguments.length - 1];" + self._INSIGHT_SCRIPT
             )
-            return self.parse_studio_insights(result)
         except Exception as exc:
             logger.debug(f"Không gọi được insight API 30D trực tiếp: {exc}")
-            return None, None
+            result = None
+        return self.parse_studio_insight_metrics(result)
 
     def _select_studio_30d_dropdown(self, driver) -> bool:
         """Chỉ đọc Analytics khi trang hiển thị kỳ 30 ngày."""
@@ -925,6 +920,7 @@ class TikTokMetricsCollector:
                     "views_7d": 0,
                     "views_30d": 0,
                     "views_30d_verified": False,
+                    "studio_views_7d": None,
                     "status": "expired",
                     "message": "Trình duyệt chưa đăng nhập TikTok"
                 }
@@ -933,7 +929,8 @@ class TikTokMetricsCollector:
             cookies_json, is_logged_in = self.extract_cookies(driver)
 
             # 2.5. Ưu tiên đọc chuẩn View 30 ngày từ API thống kê nội bộ của TikTok Studio
-            api_v30, api_fl = self._fetch_studio_views_30d_via_api(driver)
+            insight = self._fetch_studio_insight_metrics(driver)
+            api_v30, api_fl = insight["views_30d"], insight["followers"]
             if api_v30 is not None:
                 views_30d = int(api_v30)
                 views_30d_verified = True
@@ -1030,7 +1027,8 @@ class TikTokMetricsCollector:
                 "views_7d": views_30d,
                 "views_30d": views_30d,
                 "views_30d_verified": views_30d_verified,
-                "views_30d_source": "Analytics" if read_dom_views else "API",
+                "views_30d_source": ("Analytics" if read_dom_views else "API") if views_30d_verified else None,
+                "studio_views_7d": insight["views_7d"],
                 "tiktok_url": detected_url,
                 "status": status,
                 "message": "Đã đọc View 30D" if views_30d_verified else "Không đọc được View 30D"
@@ -1044,6 +1042,7 @@ class TikTokMetricsCollector:
                 "views_7d": 0,
                 "views_30d": 0,
                 "views_30d_verified": False,
+                "studio_views_7d": None,
                 "status": "error",
                 "message": f"Lỗi cào TikTok Studio: {str(e)}"
             }
@@ -1094,6 +1093,7 @@ class TikTokMetricsCollector:
                             """
                             UPDATE tiktok_accounts
                             SET tiktok_url = ?, followers = 0, views_7d = 0, views_30d_checked_at = '', prev_followers = 0, prev_views_7d = 0,
+                                studio_views_7d = NULL, studio_views_7d_checked_at = '', auto_swap_pending_at = '',
                                 followers_delta = 0, views_7d_delta = 0, metrics_baseline_date = '', avatar_path = ''
                             WHERE id = ?
                             """,
@@ -1150,6 +1150,25 @@ class TikTokMetricsCollector:
                 "message": f"Không quét được HTTP: {fast_err}",
             }
 
+    @staticmethod
+    def _auto_swap_after_scan(account_id: int, metric, views_30d, studio_views_7d) -> Optional[Dict[str, Any]]:
+        if {"30d": views_30d, "7d": studio_views_7d}.get(metric) is None:
+            return None
+        try:
+            return db_manager.auto_swap_low_views_account(account_id)
+        except Exception as exc:
+            logger.warning(f"[AUTO SWAP] Nick #{account_id}: {exc}")
+            return {"success": False, "message": str(exc)}
+
+    @staticmethod
+    def _studio_summary(views_30d, studio_views_7d, auto_swap):
+        details = [f"View 30D: {views_30d:,}" if views_30d is not None else "chưa xác minh View 30D, giữ số cũ"]
+        if studio_views_7d is not None:
+            details.append(f"View 7D: {studio_views_7d:,}")
+        if auto_swap and auto_swap.get("message"):
+            details.append(f"Auto đổi YT: {auto_swap['message']}")
+        return " | ".join(details)
+
     def _sync_account_direct_insight(
         self,
         account_id: int,
@@ -1159,8 +1178,7 @@ class TikTokMetricsCollector:
         cancel_check=None,
     ) -> Dict[str, Any]:
         """
-        Quét ẩn Followers + View 30D bằng HTTP trực tiếp (curl.exe qua VPN của nick) từ cookie DB.
-        Trả về needs_gpm=True nếu cookie hết hạn/không có phiên -> caller fallback GPM Chrome.
+        Lưu các kỳ Studio đã xác minh qua HTTP. Quét bù bằng GPM khi thiếu kỳ cần kiểm tra.
         """
         from core.vpn_manager import detect_account_country
 
@@ -1220,7 +1238,10 @@ class TikTokMetricsCollector:
             # Cookie hết hạn / curl bị chặn / API lỗi -> fallback GPM Chrome (đã qua VPN guard ở trên)
             return {"needs_gpm": True, "reason": direct.get("error") or "cookie hết hạn"}
 
-        insight_views = int(direct.get("views_30d") or 0)
+        insight_views = direct.get("views_30d")
+        studio_views_7d = direct.get("studio_views_7d")
+        if insight_views is None and studio_views_7d is None:
+            return {"needs_gpm": True, "reason": "Chưa xác minh được View 7D hoặc 30D"}
         insight_followers = direct.get("followers")
 
         # Cập nhật best-effort metadata (video_count, avatar, tự nắn link) qua Embed như luồng cũ.
@@ -1248,23 +1269,40 @@ class TikTokMetricsCollector:
         else:
             status = "ready"
 
-        db_manager.update_account_metrics(
+        saved = db_manager.update_account_metrics(
             account_id=account_id,
             followers=followers,
             views_30d=insight_views,
+            studio_views_7d=studio_views_7d,
+            expected_source_id=acc_info.get("youtube_channel_id"),
             status=status,
         )
+        if not saved:
+            return {"success": False, "account_id": account_id, "message": "Không lưu được chỉ số Studio"}
+        if insight_views is None and acc_info.get("auto_swap_metric") != "7d":
+            return {
+                "needs_gpm": True,
+                "studio_views_7d": studio_views_7d,
+                "reason": f"Đã lưu View 7D: {studio_views_7d:,}, cần kiểm tra thêm View 30D",
+            }
+        auto_swap = self._auto_swap_after_scan(account_id, cur.get("auto_swap_metric"), insight_views, studio_views_7d)
         vc_disp = int(cur.get("video_count") or acc_info.get("video_count") or 0)
+        view_message = self._studio_summary(
+            insight_views, studio_views_7d if acc_info.get("auto_swap_metric") else None, auto_swap,
+        )
         return {
             "success": True,
             "account_id": account_id,
             "followers": followers,
-            "views_7d": insight_views,
+            "views_30d": insight_views,
+            "views_7d": insight_views if insight_views is not None else int(cur.get("views_7d") or 0),
+            "studio_views_7d": studio_views_7d,
+            "auto_swap": auto_swap,
             "video_count": vc_disp,
             "status": status,
             "has_cookies": True,
             "hidden_direct": True,
-            "message": f"Quét ẩn HTTP: {followers:,} followers, View 30D: {insight_views:,}",
+            "message": f"Quét ẩn HTTP: {followers:,} followers, {view_message}",
         }
 
     def sync_account(
@@ -1278,8 +1316,8 @@ class TikTokMetricsCollector:
         """
         Complete end-to-end sync workflow for a single TikTok account:
         - Hidden HTTP Path (force_gpm=False, có cookie DB): gọi API insight trực tiếp bằng curl.exe
-          qua VPN của nick để lấy Followers + View 30D, KHÔNG mở Chrome/GPM.
-          Cookie hết hạn/không có phiên -> tự fallback mở GPM Chrome để làm mới cookie.
+          qua VPN của nick để lấy Followers + View 30D và 7D.
+          Mở GPM Chrome khi phiên hết hạn hoặc còn thiếu View 30D cho nick không chọn 7D.
         - Legacy Fast Path (không có cookie): HTTP Embed cập nhật Followers, giữ nguyên View 30D.
         - Browser Path (force_gpm=True hoặc fallback): mở GPM profile (VPN guard), lấy cookie + chỉ số.
         - cancel_check: callable trả True khi người dùng bấm Dừng / đóng tool -> dừng sớm an toàn.
@@ -1295,6 +1333,8 @@ class TikTokMetricsCollector:
         if _is_cancelled(cancel_check):
             return _aborted()
         acc_info = db_manager.get_tiktok_account(account_id) or {}
+        expected_source_id = acc_info.get("youtube_channel_id")
+        direct_weekly = None
         existing_url = (acc_info.get("tiktok_url") or "").strip()
         existing_cookie = (acc_info.get("cookies") or "").strip()
 
@@ -1317,8 +1357,9 @@ class TikTokMetricsCollector:
             if not direct_res.get("needs_gpm"):
                 return direct_res
 
+            direct_weekly = direct_res.get("studio_views_7d")
             logger.info(
-                f"[HIDDEN SCAN] Nick #{account_id}: cookie không dùng được ({direct_res.get('reason')}) -> fallback GPM Chrome"
+                f"[HIDDEN SCAN] Nick #{account_id}: {direct_res.get('reason')} -> fallback GPM Chrome"
             )
             acc_info = db_manager.get_tiktok_account(account_id) or acc_info
             existing_url = (acc_info.get("tiktok_url") or existing_url).strip()
@@ -1378,12 +1419,19 @@ class TikTokMetricsCollector:
                         "message": f"⛔ CHẶN VÀO TIKTOK! Chrome GPM của [{note_label or account_id}] chưa nhận IP VPN nước ngoài.",
                     }
             metrics = self.scrape_metrics_from_driver(driver)
+            if metrics.get("status") in ("expired", "error"):
+                return {
+                    "success": False,
+                    "account_id": account_id,
+                    "status": metrics["status"],
+                    "message": metrics.get("message") or "Không đọc được chỉ số Studio",
+                }
 
             cookies = metrics.get("cookies", "") or existing_cookie
             detected_url = metrics.get("tiktok_url") or existing_url
             followers = int(metrics.get("followers", 0) or 0)
-            views_7d = int(metrics.get("views_30d", metrics.get("views_7d", 0)) or 0)
-            views_verified = bool(metrics.get("views_30d_verified"))
+            views_30d = metrics.get("views_30d") if metrics.get("views_30d_verified") else None
+            studio_views_7d = metrics.get("studio_views_7d")
             video_count: Optional[int] = None
 
             # Nếu đã lấy được link kênh từ GPM mà DOM Studio chưa hiện số, quét bồi qua Embed (không ghi đè View 30D đã xác thực)
@@ -1412,24 +1460,36 @@ class TikTokMetricsCollector:
             else:
                 status = metrics.get("status", "ready")
 
-            db_manager.update_account_metrics(
+            saved = db_manager.update_account_metrics(
                 account_id=account_id,
                 followers=followers,
-                views_30d=views_7d if views_verified else None,
+                views_30d=views_30d,
+                studio_views_7d=studio_views_7d,
+                expected_source_id=expected_source_id,
                 video_count=video_count,
                 cookies=cookies if cookies else None,
                 status=status,
                 tiktok_url=detected_url or None
             )
+            if not saved:
+                return {"success": False, "account_id": account_id, "message": "Không lưu được chỉ số Studio"}
+            auto_swap = self._auto_swap_after_scan(
+                account_id, current_acc.get("auto_swap_metric"), views_30d, studio_views_7d,
+            )
 
+            weekly_result = studio_views_7d if studio_views_7d is not None else direct_weekly
+            view_message = self._studio_summary(views_30d, weekly_result, auto_swap)
             return {
                 "success": True,
                 "account_id": account_id,
                 "followers": followers,
-                "views_7d": views_7d if views_verified else int(current_acc.get("views_7d") or 0),
+                "views_30d": views_30d,
+                "views_7d": views_30d if views_30d is not None else int(current_acc.get("views_7d") or 0),
+                "studio_views_7d": weekly_result,
+                "auto_swap": auto_swap,
                 "status": status,
                 "has_cookies": bool(cookies),
-                "message": f"Đồng bộ: {followers:,} followers, " + (f"View 30D: {views_7d:,}" if views_verified else "chưa đọc được View 30D, giữ số cũ")
+                "message": f"Đồng bộ: {followers:,} followers, {view_message}",
             }
 
         except Exception as e:

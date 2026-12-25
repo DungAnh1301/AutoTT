@@ -491,7 +491,9 @@ class SmartYouTubeHarvester:
         )
 
         if auto_swap_reserve_on_exhausted:
-            swap_res = db_manager.swap_account_to_reserve_channel(account_id, reason="channel_exhausted")
+            swap_res = db_manager.swap_account_to_reserve_channel(
+                account_id, reason="channel_exhausted", expected_source_id=int(yt_db_id),
+            )
             if swap_res.get("success"):
                 if log_func:
                     log_func(f"🔄 [{ma_note}] Kênh cũ đã cạn sạch -> Tự động đổi sang kênh dự bị '{swap_res['channel_name']}'!")

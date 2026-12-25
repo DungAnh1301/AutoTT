@@ -9,6 +9,8 @@ import json
 from pathlib import Path
 from typing import Dict, Any
 
+from core.safe_file_io import safe_atomic_write_json
+
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent
     _meipass = getattr(sys, "_MEIPASS", None)
@@ -51,7 +53,7 @@ DEFAULT_GPM_URL = "http://127.0.0.1:19995"
 
 APP_NAME = "AutoTT"
 APP_SUBTITLE = "YOUTUBE CHANNEL ➔ CLI AI ➔ GPU RENDER ➔ TIKTOK AUTO"
-APP_VERSION = "v1.4.4"
+APP_VERSION = "v1.4.5"
 
 DEFAULT_AI_PROMPT_TEMPLATE = (
     "Original video title: \"{original_title}\"\n"
@@ -161,9 +163,7 @@ def save_app_settings(new_settings: Dict[str, Any]) -> bool:
         current.update(new_settings)
         current.pop("deepseek_api_key", None)
         current.pop("gemini_api_key", None)
-        tmp = SETTINGS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, SETTINGS_FILE)
+        safe_atomic_write_json(SETTINGS_FILE, current)
         return True
     except Exception:
         return False
@@ -191,9 +191,7 @@ def save_render_config(new_cfg: Dict[str, Any]) -> bool:
     try:
         cur = load_render_config()
         cur.update(new_cfg)
-        tmp = RENDER_CFG_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, RENDER_CFG_FILE)
+        safe_atomic_write_json(RENDER_CFG_FILE, cur)
         return True
     except Exception:
         return False

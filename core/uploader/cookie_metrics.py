@@ -244,6 +244,7 @@ def auto_save_cookie_if_missing(ma_note: str, driver, db_instance=None, log_func
                             """
                             UPDATE tiktok_accounts
                             SET followers = 0, views_7d = 0, views_30d_checked_at = '', prev_followers = 0, prev_views_7d = 0,
+                                studio_views_7d = NULL, studio_views_7d_checked_at = '', auto_swap_pending_at = '',
                                 followers_delta = 0, views_7d_delta = 0, metrics_baseline_date = '', avatar_path = ''
                             WHERE id = ?
                             """,
@@ -295,6 +296,7 @@ class UploadInsights:
         self.started = False
         self.pending = False
         self.saved = False
+        self.account = None
         self.next_poll = 0.0
 
     def start(self, driver):
@@ -303,9 +305,10 @@ class UploadInsights:
         self.started = True
         try:
             from core.tiktok_metrics import tiktok_metrics_collector
+            self.account = db_manager.find_account_by_note(self.note)
             tiktok_metrics_collector.start_upload_insights(driver)
             self.pending = True
-            self.log(f"📊 [CHECK STUDIO] [{self.note}] Đang quét ngầm View 30D trong lúc Up...")
+            self.log(f"📊 [CHECK STUDIO] [{self.note}] Đang quét ngầm View 30D và 7D trong lúc Up...")
         except Exception as exc:
             self.log(f"⚠️ [CHECK STUDIO] [{self.note}] Sẽ quét lại sau đăng: {exc}")
 
@@ -319,8 +322,11 @@ class UploadInsights:
                 return
             self.pending = False
             from core.tiktok_metrics import tiktok_metrics_collector
-            views, followers = tiktok_metrics_collector.parse_studio_insights(result)
-            if views is None:
+            metrics = tiktok_metrics_collector.parse_studio_insight_metrics(result)
+            views = metrics["views_30d"]
+            weekly = metrics["views_7d"]
+            followers = metrics["followers"]
+            if views is None and weekly is None:
                 data = result.get("data") if isinstance(result, dict) else None
                 if isinstance(data, dict):
                     history = data.get("vv_history", data.get("video_views"))
@@ -329,18 +335,26 @@ class UploadInsights:
                     reason = "không có phản hồi hợp lệ"
                 self.log(f"⚠️ [CHECK STUDIO] [{self.note}] {reason}, sẽ thử lại sau đăng")
                 return
-            account = db_manager.find_account_by_note(self.note)
+            account = self.account
             if not account:
                 return
-            self.saved = db_manager.update_account_metrics(
+            saved = db_manager.update_account_metrics(
                 account_id=account["id"], followers=followers, views_30d=views,
+                studio_views_7d=weekly, expected_source_id=account.get("youtube_channel_id"),
                 status="graduated" if followers is not None and followers >= 10000 else None,
             )
-            if self.saved:
-                self.log(f"✅ [CHECK STUDIO] [{self.note}] API 30/30 ngày | View 30D: {views:,}")
+            if saved:
+                self.saved = views is not None
+                summary = f"View 30D: {views:,}" if views is not None else "Chưa xác minh View 30D"
+                if not self.saved:
+                    summary += ", sẽ thử lại sau đăng"
+                if weekly is not None:
+                    summary += f" | View 7D: {weekly:,}"
+                self.log(f"✅ [CHECK STUDIO] [{self.note}] API | {summary}")
                 if self.on_saved:
                     self.on_saved(self.note)
-                _analyze_studio_views(account["id"], views)
+                if views is not None:
+                    _analyze_studio_views(account["id"], views)
         except Exception as exc:
             self.pending = False
             self.log(f"⚠️ [CHECK STUDIO] [{self.note}] Lỗi quét ngầm: {exc}")
@@ -355,7 +369,7 @@ def _analyze_studio_views(account_id, views):
             pass
 
 
-def auto_check_studio_metrics_after_upload(ma_note: str, driver, log_func=None) -> bool:
+def auto_check_studio_metrics_after_upload(ma_note: str, driver, log_func=None, *, upload_account=None) -> bool:
     """
     Tiện đang bật VPN + mở Chrome GPM sau khi đăng xong toàn bộ các Part:
     vào thẳng TikTok Studio Overview (https://www.tiktok.com/tiktokstudio?lang=en)
@@ -373,19 +387,14 @@ def auto_check_studio_metrics_after_upload(ma_note: str, driver, log_func=None) 
                 log_func(msg)
 
     clean_n = str(ma_note).strip()
-    acc = None
     try:
-        all_accs = db_manager.get_all_tiktok_accounts()
-        for a in all_accs:
-            cands = (
-                str(a.get("gpm_note") or "").strip().lower(),
-                str(a.get("phone_note") or "").strip().lower(),
-                str(a.get("note") or "").strip().lower(),
-                str(a.get("gpm_id") or "").strip().lower(),
-            )
-            if clean_n.lower() in cands:
-                acc = a
-                break
+        if upload_account:
+            acc = db_manager.get_tiktok_account(upload_account["id"])
+        else:
+            acc = db_manager.find_account_by_note(clean_n)
+            if not acc:
+                acc = next((row for row in db_manager.get_all_tiktok_accounts()
+                            if (row.get("gpm_id") or "").strip().casefold() == clean_n.casefold()), None)
     except Exception as exc:
         _log(f"⚠️ [CHECK STUDIO] [{clean_n}] Lỗi đọc tài khoản: {exc}")
         return False
@@ -399,7 +408,7 @@ def auto_check_studio_metrics_after_upload(ma_note: str, driver, log_func=None) 
     existing_cookie = str(acc.get("cookies") or "").strip()
 
     try:
-        _log(f"📊 [CHECK STUDIO] [{clean_n}] Đang quét Follow và View 30D...")
+        _log(f"📊 [CHECK STUDIO] [{clean_n}] Đang quét Follow, View 30D và 7D...")
         live_url = extract_tiktok_url_from_driver(driver)
 
         # Điều hướng về trang chủ TikTok Studio (đủ ngữ cảnh cookie để gọi insight API 30 ngày & dự phòng DOM Analytics)
@@ -416,14 +425,14 @@ def auto_check_studio_metrics_after_upload(ma_note: str, driver, log_func=None) 
         )
 
         metrics = tiktok_metrics_collector.scrape_metrics_from_driver(driver)
-        if metrics.get("status") in ("error", "expired") and not metrics.get("views_30d_verified"):
+        if metrics.get("status") in ("error", "expired"):
             _log(f"⚠️ [CHECK STUDIO] [{clean_n}] {metrics.get('message')} | Giữ nguyên View 30D")
             return False
         cookies = metrics.get("cookies") or existing_cookie
         detected_url = live_url or metrics.get("tiktok_url") or existing_url
         followers = int(metrics.get("followers") or 0)
-        views_30d = int(metrics.get("views_30d", metrics.get("views_7d", 0)) or 0)
-        views_verified = bool(metrics.get("views_30d_verified"))
+        views_30d = metrics.get("views_30d") if metrics.get("views_30d_verified") else None
+        weekly = metrics.get("studio_views_7d")
         video_count = None
 
         # Bổ sung/fallback qua HTTP Embed cho Follow / video_count / avatar (KHÔNG ghi đè View 30D đã xác thực từ Studio)
@@ -453,7 +462,9 @@ def auto_check_studio_metrics_after_upload(ma_note: str, driver, log_func=None) 
         saved = db_manager.update_account_metrics(
             account_id=aid,
             followers=followers or None,
-            views_30d=views_30d if views_verified else None,
+            views_30d=views_30d,
+            studio_views_7d=weekly,
+            expected_source_id=(upload_account or acc).get("youtube_channel_id"),
             video_count=video_count,
             cookies=cookies if cookies else None,
             status=status,
@@ -462,11 +473,13 @@ def auto_check_studio_metrics_after_upload(ma_note: str, driver, log_func=None) 
         if not saved:
             _log(f"⚠️ [CHECK STUDIO] [{clean_n}] Không lưu được chỉ số")
             return False
-        if not views_verified:
-            _log(f"⚠️ [CHECK STUDIO] [{clean_n}] Không đọc được View 30D, giữ nguyên số cũ")
-            return False
+        if views_30d is None:
+            detail = f" | View 7D: {weekly:,}" if weekly is not None else ""
+            _log(f"⚠️ [CHECK STUDIO] [{clean_n}] Không đọc được View 30D, giữ nguyên số cũ{detail}")
+            return weekly is not None
         _log(
             f"✅ [CHECK STUDIO] [{clean_n}] {metrics.get('views_30d_source', 'Studio')} | Follow: {followers:,} | View 30D: {views_30d:,}"
+            + (f" | View 7D: {weekly:,}" if weekly is not None else "")
             + (f" | Kênh: {detected_url}" if detected_url else "")
         )
         _analyze_studio_views(aid, views_30d)
